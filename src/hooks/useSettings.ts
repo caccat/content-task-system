@@ -9,7 +9,9 @@ export function useSettings() {
     try {
       const { data, error } = await supabase
         .from('settings')
-        .select('*');
+        .select('*')
+        .not('key', 'like', 'ranking_*')
+        .not('key', 'like', 'article_review_*');
 
       if (error) {
         console.error('Error fetching settings:', error);

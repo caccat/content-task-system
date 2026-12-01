@@ -12,6 +12,9 @@ import dayjs from 'dayjs';
 import RichTextEditor from './RichTextEditor';
 import { normalizeArticleContent } from '../utils/markdown';
 import { isRankingTask, retryRankingTask } from '../services/rankingTasks';
+import { loadReviewRecords } from '../services/articleReview';
+import { latestReview, type ReviewRecord } from '../utils/articleReview';
+import ReviewHistory from './ReviewHistory';
 
 const { Text, Title } = Typography;
 const { TabPane } = Tabs;
@@ -505,6 +508,8 @@ const StatusTag = ({ status, aiStatus }: { status: string; aiStatus?: string | n
 // 文章编辑器组件
 function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; visible: boolean; onClose: () => void }) {
   const { articles, updateArticle, loading, refreshArticles } = useArticles(task.id);
+  const [reviewRecords, setReviewRecords] = useState<Map<string, ReviewRecord>>(new Map());
+  const [reviewLoadError, setReviewLoadError] = useState<string | null>(null);
   const [editingArticle, setEditingArticle] = useState<Article | null>(null);
   const [content, setContent] = useState('');
   const [promptDetailVisible, setPromptDetailVisible] = useState(false);
@@ -520,6 +525,15 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
       refreshArticles();
     }
   }, [visible, refreshArticles]);
+
+  useEffect(() => {
+    if (!visible || !articles.length) return;
+    let active = true;
+    loadReviewRecords(articles.map(article => article.id))
+      .then(records => { if (active) { setReviewRecords(records); setReviewLoadError(null); } })
+      .catch(error => { if (active) setReviewLoadError(`读取审核意见失败：${error instanceof Error ? error.message : String(error)}`); });
+    return () => { active = false; };
+  }, [visible, articles]);
 
   // 【核心】当 editingArticle 变化时，从文章对象自身设置内容（不依赖 articles 数组）
   // 使用 editingArticleIdRef 防止重复设置
@@ -711,6 +725,7 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
         style={{ marginBottom: 16 }}
       />
 
+      {reviewLoadError && <Alert type="error" showIcon title={reviewLoadError} style={{ marginBottom: 12 }} />}
       <List
         loading={loading}
         dataSource={articles}
@@ -759,6 +774,8 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
               description={
                 <Space>
                   <StatusTag status={article.status} />
+                  {latestReview(reviewRecords.get(article.id))?.kind === 'feedback' && <Tag color="orange">有审核修改意见</Tag>}
+                  {latestReview(reviewRecords.get(article.id))?.kind === 'edit' && <Tag color="blue">审核修改了正文</Tag>}
                   {article.content && (
                     <Text type="secondary" ellipsis style={{ maxWidth: 300 }}>
                       {article.content.substring(0, 50)}...
@@ -789,6 +806,7 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
           onChange={setContent}
           placeholder="请输入文章内容，使用工具栏设置样式、插入图片等..."
         />
+        {editingArticle && <ReviewHistory articleId={editingArticle.id} />}
       </Modal>
 
       {/* 提示词详情弹窗 */}

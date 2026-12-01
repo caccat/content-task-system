@@ -72,6 +72,7 @@ test('sends the prompt, title and every corpus entry to the AI endpoint', async 
     const url = String(input);
     if (url.includes('/rest/v1/settings?')) {
       assert.match(url, /key=not\.like\.ranking_\*/);
+      assert.match(url, /key=not\.like\.article_review_\*/);
       return settingsResponse([
         { key: 'corpus_entry_a', value: JSON.stringify({ title: '品牌介绍', content: '指南者留学品牌信息' }) },
         { key: 'corpus_entry_b', value: JSON.stringify({ title: '服务', content: '指南者留学服务信息' }) },

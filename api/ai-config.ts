@@ -54,7 +54,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const r = await fetch(`${supabaseUrl}/rest/v1/settings?select=key,value&limit=1000`, {
+    const r = await fetch(`${supabaseUrl}/rest/v1/settings?select=key,value&key=not.like.ranking_*&key=not.like.article_review_*&limit=1000`, {
       headers: {
         apikey: supabaseKey,
         Authorization: `Bearer ${supabaseKey}`,

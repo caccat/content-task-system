@@ -46,6 +46,10 @@ async function fetchWithRetry<T>(
 let tasksCache: { data: TaskWithArticles[]; ts: number } | null = null;
 const TASKS_CACHE_TTL = 30 * 1000; // 缓存有效期 30 秒，过期后台静默刷新
 
+export function invalidateTasksCache() {
+  tasksCache = null;
+}
+
 // 文章列表轻量字段（不含全文 content，改用 content_head 摘要，大幅减少传输量）
 const ARTICLE_LIST_COLUMNS = 'id, task_id, status, website, notes, published_at, published_by, published_url, media_published_at, created_at, updated_at, content_head';
 

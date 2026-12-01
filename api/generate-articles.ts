@@ -52,7 +52,7 @@ async function getAiConfigFromSupabase(
   const pageSize = 1000;
   for (let offset = 0; ; offset += pageSize) {
     const response = await fetch(
-      `${supabaseUrl}/rest/v1/settings?select=key,value&key=not.like.ranking_*&order=key.asc&limit=${pageSize}&offset=${offset}`,
+      `${supabaseUrl}/rest/v1/settings?select=key,value&key=not.like.ranking_*&key=not.like.article_review_*&order=key.asc&limit=${pageSize}&offset=${offset}`,
       {
         headers: {
           apikey: supabaseKey,

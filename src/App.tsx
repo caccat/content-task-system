@@ -28,6 +28,7 @@ import WebsiteManager from './components/WebsiteManager';
 import PromptManager from './components/PromptManager';
 import CorpusManager from './components/CorpusManager';
 import RankingImport from './components/RankingImport';
+import ArticleReview from './components/ArticleReview';
 import Settings from './components/Settings';
 import ErrorBoundary from './components/ErrorBoundary';
 import { supabase } from './supabase';
@@ -41,7 +42,7 @@ const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 
 // 子页面类型
 type CreatorSubPage = 'create' | 'ranking' | 'created' | 'websites' | 'overdue';
-type WriterSubPage = 'prompts' | 'corpus' | 'draft' | 'ready' | 'completed';
+type WriterSubPage = 'prompts' | 'corpus' | 'draft' | 'review' | 'ready' | 'completed';
 type PublisherSubPage = 'tasks' | 'ready' | 'completed';
 type SettingsSubPage = 'general' | 'notifications';
 const RANKING_PAGE_STORAGE_KEY = 'content_task_ranking_page_active';
@@ -149,6 +150,7 @@ function App() {
 
   // 任务统计数据（用于菜单徽章）
   const [taskStats, setTaskStats] = useState({ draft: 0, ready: 0, completed: 0 });
+  const [statsRefreshVersion, setStatsRefreshVersion] = useState(0);
   // 侧边栏统计使用的日期
   const [statsDate, setStatsDate] = useState<dayjs.Dayjs>(dayjs());
   // 是否锁定统计日期（锁定后不跟随页面选择器变化）
@@ -198,7 +200,7 @@ function App() {
     fetchTaskStats();
     const interval = setInterval(fetchTaskStats, 120000);
     return () => clearInterval(interval);
-  }, [statsDate]);
+  }, [statsDate, statsRefreshVersion]);
 
   // 子页面通知 App 当前选中的日期（未锁定时自动跟随）
   const handleChildDateChange = (date: dayjs.Dayjs) => {
@@ -254,6 +256,11 @@ function App() {
               <Badge count={taskStats.draft} style={{ marginLeft: 8, backgroundColor: '#ff4d4f' }} />
             </span>
           ),
+        },
+        {
+          key: 'writer-review',
+          icon: <FileTextOutlined />,
+          label: '审核',
         },
         {
           key: 'writer-ready',
@@ -351,6 +358,8 @@ function App() {
         switch (writerSubPage) {
           case 'draft':
             return <ContentWriter defaultStatus="draft" onOpenSettings={() => setCurrentRole('settings')} onDateChange={handleChildDateChange} />;
+          case 'review':
+            return <ArticleReview onStatusChange={() => setStatsRefreshVersion(version => version + 1)} />;
           case 'ready':
             return <ContentWriter defaultStatus="ready" onOpenSettings={() => setCurrentRole('settings')} onDateChange={handleChildDateChange} />;
           case 'completed':
@@ -604,7 +613,7 @@ function App() {
               if (!openKeys.includes('writer')) {
                 setOpenKeys(prev => [...prev, 'writer']);
               }
-              if (key === 'writer-draft' || key === 'writer-ready' || key === 'writer-completed' || key === 'writer-prompts' || key === 'writer-corpus') {
+              if (key === 'writer-draft' || key === 'writer-review' || key === 'writer-ready' || key === 'writer-completed' || key === 'writer-prompts' || key === 'writer-corpus') {
                 // 保持 writer 菜单展开
               }
             } else if (key.startsWith('publisher-')) {
