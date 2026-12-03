@@ -9,6 +9,8 @@ import { supabase } from '../supabase';
 import { CITIES, WEBSITES as DEFAULT_WEBSITES, type Article } from '../types';
 import { deadlineTargetsForGroups, updateTaskDeadlines, type DeadlineUpdateFailure } from '../utils/batchTaskDeadline';
 import { updateTaskDeadlineIfIncomplete } from '../services/batchTaskDeadline';
+import { useContentProducers } from '../hooks/useContentProducers';
+import { buildBatchTasks, summarizeBatchAssignments, validateBatchAssignmentTargets } from '../utils/batchAssignments';
 
 const { TextArea } = Input;
 const { Text, Title } = Typography;
@@ -286,6 +288,7 @@ interface WebsiteConfig {
   websiteId: string;
   count: number;
   notes: string[]; // 每篇文章的备注
+  producerId?: string;
 }
 
 // 批量任务行数据
@@ -305,7 +308,7 @@ function classifyPromptType(typeName: string): 'original' | 'multi' | 'online' {
 }
 
 // 批量任务创建 - 新设计
-function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit: (tasks: any[]) => void; loading: boolean; hideCreatedTab?: boolean }) {
+function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit: (tasks: ReturnType<typeof buildBatchTasks>) => Promise<void>; loading: boolean; hideCreatedTab?: boolean }) {
   const [activeTab, setActiveTab] = useState<'create' | 'created'>('create');
   const [categoryTab, setCategoryTab] = useState<'all' | 'original' | 'multi' | 'online'>('all');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
@@ -316,6 +319,7 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
   const [collapsedTypes, setCollapsedTypes] = useState<Record<string, boolean>>({});
   const promptTypes = usePromptTypes();
   const { websites: managedWebsites } = useWebsites();
+  const { producers, loading: producersLoading, error: producersError, refreshProducers } = useContentProducers();
 
   // 按分类过滤提示词类型
   const filteredPromptTypes = useMemo(() => {
@@ -339,6 +343,7 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
   };
 
   const [rows, setRows] = useState<BatchTaskRow[]>([createEmptyRow()]);
+  const previewTasks = useMemo(() => buildBatchTasks(rows), [rows]);
   const [previewVisible, setPreviewVisible] = useState(false);
   const [draftRestored, setDraftRestored] = useState(false);
 
@@ -767,33 +772,6 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
     },
   };
 
-  // 生成任务数据
-  const generateTasks = () => {
-    const tasks: any[] = [];
-    rows.forEach(row => {
-      if (!row.city) return;
-      
-      // 为每个提示词类型的每个网站配置生成任务
-      Object.entries(row.promptTypeConfigs).forEach(([promptTypeId, configs]) => {
-        configs.forEach(config => {
-          for (let i = 0; i < config.count; i++) {
-            tasks.push({
-              city: row.city,
-              quantity: 1,
-              websites: [config.websiteId],
-              prompt_type: promptTypeId,
-              writing_suggestions: config.notes[i] || null,
-              deadline: row.deadline.format('YYYY-MM-DD'),
-              status: 'pending',
-              created_by: '任务创建者',
-            });
-          }
-        });
-      });
-    });
-    return tasks;
-  };
-
   // 打开详细配置
   const openDetailConfig = () => {
     if (selectedRowKeys.length !== 1) {
@@ -806,9 +784,19 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
 
   // 预览并创建
   const handlePreview = () => {
-    const validRows = rows.filter(r => r.city && r.totalCount > 0);
-    if (validRows.length === 0) {
-      message.error('请至少填写一个城市及文章数量');
+    if (producersLoading) { message.warning('正在读取生成者名单，请稍后重试'); return; }
+    if (producersError) { message.error(producersError); return; }
+    const configuredRows = rows.filter(row => Object.values(row.promptTypeConfigs).some(configs => configs.some(config => config.count > 0)));
+    if (!configuredRows.length) {
+      message.error('请至少配置一篇文章');
+      return;
+    }
+    if (configuredRows.some(row => !row.city.trim())) { message.error('有已配置任务的行未填写城市'); return; }
+    const tasks = previewTasks;
+    const validationError = validateBatchAssignmentTargets(tasks, new Set(managedWebsites.map(site => site.id)), new Set(producers.filter(person => person.is_active).map(person => person.id)));
+    if (validationError) { message.error(validationError); return; }
+    if (!tasks.length) {
+      message.error('没有可创建的任务');
       return;
     }
     setPreviewVisible(true);
@@ -827,12 +815,15 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
 
   // 确认创建
   const handleCreate = async () => {
-    const tasks = generateTasks();
+    const tasks = previewTasks;
     if (tasks.length === 0) {
       message.error('没有可创建的任务');
       return;
     }
     try {
+      const latestProducers = await refreshProducers();
+      const validationError = validateBatchAssignmentTargets(tasks, new Set(managedWebsites.map(site => site.id)), new Set(latestProducers.filter(person => person.is_active).map(person => person.id)));
+      if (validationError) throw new Error(validationError);
       await onSubmit(tasks);
       setPreviewVisible(false);
       setRows([createEmptyRow()]);
@@ -857,6 +848,9 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
     });
     return { totalCities, totalArticles, typeStats };
   }, [rows]);
+
+  const previewSummary = summarizeBatchAssignments(previewTasks);
+  const previewCityCount = new Set(previewTasks.map(task => task.city)).size;
 
   // 收起的列数量；以及"已收起但仍配了任务"的列（需要提醒用户，避免以为配置丢了）
   const collapsedCount = filteredPromptTypes.filter(t => collapsedTypes[t.id]).length;
@@ -993,6 +987,7 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
             row={rows.find(r => r.id === detailRowId)!}
             promptTypes={promptTypes}
             managedWebsites={managedWebsites}
+            producers={producers}
             defaultActiveType={activePromptType}
             onUpdate={(configs) => updateWebsiteConfig(detailRowId, configs.promptTypeId, configs.websiteConfigs)}
           />
@@ -1006,15 +1001,16 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
         onCancel={() => setPreviewVisible(false)}
         onOk={handleCreate}
         confirmLoading={loading}
-        width={700}
+        width={900}
       >
         <Space direction="vertical" style={{ width: '100%' }}>
-          <Text>共 {stats.totalCities} 个城市，{stats.totalArticles} 篇文章，将全部创建</Text>
+          <Text>共 {previewCityCount} 个城市，{previewSummary.total} 篇文章，将全部创建</Text>
           <Table
-            dataSource={rows.filter(r => r.city)}
+            rowKey="id"
+            dataSource={rows.filter(row => row.city && Object.values(row.promptTypeConfigs).some(configs => configs.some(config => config.count > 0)))}
             columns={[
               { title: '城市', dataIndex: 'city', key: 'city' },
-              { title: '文章总数', dataIndex: 'totalCount', key: 'totalCount' },
+              { title: '文章总数', key: 'totalCount', render: (_: unknown, row: BatchTaskRow) => Object.values(row.promptTypeConfigs).flat().reduce((sum, config) => sum + config.count, 0) },
               ...promptTypes.map(type => ({
                 title: collapsedTypes[type.id] ? `${type.type}（已收起，仍会创建）` : type.type,
                 key: type.id,
@@ -1034,6 +1030,16 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
             pagination={false}
             size="small"
           />
+          <Title level={5}>网站任务分布</Title>
+          <Table rowKey="id" size="small" pagination={false} dataSource={previewSummary.byWebsite} columns={[
+            { title: '发布网站', dataIndex: 'id', render: (id: string) => getWebsiteName(id) },
+            { title: '文章数', dataIndex: 'count', render: (count: number) => `${count} 篇` },
+          ]} />
+          <Title level={5}>生成者任务分布</Title>
+          <Table rowKey="id" size="small" pagination={false} dataSource={previewSummary.byProducer} columns={[
+            { title: '生成者', dataIndex: 'id', render: (id: string) => producers.find(person => person.id === id)?.name || '未分配' },
+            { title: '文章数', dataIndex: 'count', render: (count: number) => `${count} 篇` },
+          ]} />
         </Space>
       </Modal>
     </>
@@ -1045,12 +1051,14 @@ function DetailConfigPanel({
   row,
   promptTypes,
   managedWebsites,
+  producers,
   defaultActiveType,
   onUpdate,
 }: {
   row: BatchTaskRow;
   promptTypes: { id: string; type: string; content: string; exampleUrl: string; createdAt: string }[];
   managedWebsites: {id: string; name: string; platform: string}[];
+  producers: {id: string; name: string; is_active: boolean}[];
   defaultActiveType?: string;
   onUpdate: (configs: { promptTypeId: string; websiteConfigs: WebsiteConfig[] }) => void;
 }) {
@@ -1077,7 +1085,7 @@ function DetailConfigPanel({
     const configs = row.promptTypeConfigs[promptTypeId] || [];
     onUpdate({
       promptTypeId,
-      websiteConfigs: [...configs, { websiteId: '', count: 1, notes: [] }],
+      websiteConfigs: [...configs, { websiteId: '', count: 1, notes: [], producerId: '' }],
     });
   };
 
@@ -1104,6 +1112,7 @@ function DetailConfigPanel({
   return (
     <div>
       <Title level={5}>{row.city} - 详细配置</Title>
+      <Text type="secondary">同一网站可以添加多条配置，分别指定生成者和篇数。</Text>
       <Tabs activeKey={categoryTab} onChange={(key) => setCategoryTab(key as 'original' | 'multi' | 'online')} size="small">
         <Tabs.TabPane tab="原本" key="original">
           {currentTypes.length === 0 ? (
@@ -1133,6 +1142,15 @@ function DetailConfigPanel({
                                 </Select.Option>
                               ))}
                             </Select>
+                            <Select
+                              value={config.producerId || undefined}
+                              placeholder="选择生成者"
+                              style={{ width: 150 }}
+                              showSearch
+                              optionFilterProp="label"
+                              options={producers.filter(person => person.is_active || person.id === config.producerId).map(person => ({ value: person.id, label: `${person.name}${person.is_active ? '' : '（已停用）'}`, disabled: !person.is_active }))}
+                              onChange={(value) => updateConfig(type.id, idx, { producerId: value })}
+                            />
                             <InputNumber
                               min={1}
                               value={config.count}
@@ -1194,6 +1212,15 @@ function DetailConfigPanel({
                                 </Select.Option>
                               ))}
                             </Select>
+                            <Select
+                              value={config.producerId || undefined}
+                              placeholder="选择生成者"
+                              style={{ width: 150 }}
+                              showSearch
+                              optionFilterProp="label"
+                              options={producers.filter(person => person.is_active || person.id === config.producerId).map(person => ({ value: person.id, label: `${person.name}${person.is_active ? '' : '（已停用）'}`, disabled: !person.is_active }))}
+                              onChange={(value) => updateConfig(type.id, idx, { producerId: value })}
+                            />
                             <InputNumber
                               min={1}
                               value={config.count}
@@ -1254,6 +1281,15 @@ function DetailConfigPanel({
                                 </Select.Option>
                               ))}
                             </Select>
+                            <Select
+                              value={config.producerId || undefined}
+                              placeholder="选择生成者"
+                              style={{ width: 150 }}
+                              showSearch
+                              optionFilterProp="label"
+                              options={producers.filter(person => person.is_active || person.id === config.producerId).map(person => ({ value: person.id, label: `${person.name}${person.is_active ? '' : '（已停用）'}`, disabled: !person.is_active }))}
+                              onChange={(value) => updateConfig(type.id, idx, { producerId: value })}
+                            />
                             <InputNumber
                               min={1}
                               value={config.count}

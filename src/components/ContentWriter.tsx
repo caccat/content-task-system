@@ -15,6 +15,8 @@ import { isRankingTask, retryRankingTask } from '../services/rankingTasks';
 import { loadReviewRecords } from '../services/articleReview';
 import { latestReview, type ReviewRecord } from '../utils/articleReview';
 import ReviewHistory from './ReviewHistory';
+import { useContentProducers } from '../hooks/useContentProducers';
+import { matchesProducerAssignment, UNASSIGNED_PRODUCER } from '../utils/batchAssignments';
 
 const { Text, Title } = Typography;
 const { TabPane } = Tabs;
@@ -904,6 +906,7 @@ function ManualGenerateSection({
   refreshTasks,
   websites,
   prompts,
+  producerName,
 }: {
   tasks: TaskWithArticles[];
   loading: boolean;
@@ -915,6 +918,7 @@ function ManualGenerateSection({
   refreshTasks: () => void;
   websites: any[];
   prompts: any[];
+  producerName: (id: string | null | undefined) => string;
 }) {
   const getWebsiteLabels = (websiteIds: string[]) => {
     if (websites.length === 0) return [];
@@ -941,6 +945,7 @@ function ManualGenerateSection({
       key: 'city',
       width: 100,
     },
+    { title: '生成者', dataIndex: 'content_producer_id', key: 'content_producer_id', width: 110, render: (id: string | null) => producerName(id) },
     {
       title: '提示词类型',
       dataIndex: 'prompt_type',
@@ -1081,6 +1086,7 @@ function AiGenerateSection({
   prompts,
   onBatchRetry,
   onBatchSwitchToManual,
+  producerName,
 }: {
   tasks: TaskWithArticles[];
   loading: boolean;
@@ -1092,6 +1098,7 @@ function AiGenerateSection({
   prompts: any[];
   onBatchRetry?: (taskIds: string[]) => void;
   onBatchSwitchToManual?: (taskIds: string[]) => void;
+  producerName: (id: string | null | undefined) => string;
 }) {
   const [activeTab, setActiveTab] = useState('generating');
   
@@ -1213,6 +1220,7 @@ function AiGenerateSection({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <Space>
             <Text strong style={{ fontSize: 16 }}>{task.city}</Text>
+            <Tag color="cyan">{producerName(task.content_producer_id)}</Tag>
             {isRankingTask(task.created_by) && <Tag color="purple">排名分析表</Tag>}
             {getWebsiteLabels(task.websites).map((site, idx) => (
               <Tag key={idx} color="green">{site}</Tag>
@@ -1638,11 +1646,14 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
   const [activeTab, setActiveTab] = useState(defaultStatus === 'draft' ? 'manual' : 'manual');
   const { websites } = useWebsites();
   const { prompts } = usePrompts();
+  const { producers, error: producersError } = useContentProducers(defaultStatus === 'draft');
+  const producerName = (id: string | null | undefined) => producers.find(person => person.id === id)?.name || '未分配';
 
   // 筛选状态
   const [filterCity, setFilterCity] = useState<string | undefined>(undefined);
   const [filterPromptType, setFilterPromptType] = useState<string | undefined>(undefined);
   const [filterWebsite, setFilterWebsite] = useState<string | undefined>(undefined);
+  const [filterProducer, setFilterProducer] = useState<string | undefined>(undefined);
   const [filterHasNote, setFilterHasNote] = useState<string | undefined>(undefined); // 备注筛选：has_note / no_note
   const [selectedDate, setSelectedDate] = useState<dayjs.Dayjs>(dayjs());
 
@@ -1726,12 +1737,13 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
       if (filterCity && task.city !== filterCity) return false;
       if (filterPromptType && task.prompt_type !== filterPromptType) return false;
       if (filterWebsite && (!task.websites || !task.websites.includes(filterWebsite))) return false;
+      if (!matchesProducerAssignment(task.content_producer_id, filterProducer)) return false;
       // 备注筛选
       if (filterHasNote === 'has_note' && !task.writing_suggestions) return false;
       if (filterHasNote === 'no_note' && task.writing_suggestions) return false;
       return true;
     });
-  }, [tasks, filterCity, filterPromptType, filterWebsite, filterHasNote, selectedDate]);
+  }, [tasks, filterCity, filterPromptType, filterWebsite, filterProducer, filterHasNote, selectedDate]);
 
   const aiTasks = useMemo(() => {
     return tasks.filter(task => {
@@ -1746,12 +1758,13 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
       if (filterCity && !(isRankingTask(task.created_by) ? task.city.split('、').includes(filterCity) : task.city === filterCity)) return false;
       if (filterPromptType && task.prompt_type !== filterPromptType) return false;
       if (filterWebsite && (!task.websites || !task.websites.includes(filterWebsite))) return false;
+      if (!matchesProducerAssignment(task.content_producer_id, filterProducer)) return false;
       // 备注筛选
       if (filterHasNote === 'has_note' && !task.writing_suggestions) return false;
       if (filterHasNote === 'no_note' && task.writing_suggestions) return false;
       return true;
     });
-  }, [tasks, filterCity, filterPromptType, filterWebsite, filterHasNote, selectedDate]);
+  }, [tasks, filterCity, filterPromptType, filterWebsite, filterProducer, filterHasNote, selectedDate]);
 
   // 待发布任务（所有有 ready 状态文章的任务）
   const readyTasks = useMemo(() => {
@@ -2527,6 +2540,16 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
                     options={websites.map(w => ({ label: `${w.name} (${w.platform})`, value: w.id }))}
                   />
                   <Select
+                    placeholder="选择生成者"
+                    value={filterProducer}
+                    onChange={setFilterProducer}
+                    allowClear
+                    showSearch
+                    optionFilterProp="label"
+                    style={{ width: 160 }}
+                    options={[...producers.map(person => ({ label: `${person.name}${person.is_active ? '' : '（已停用）'}`, value: person.id })), { label: '未分配', value: UNASSIGNED_PRODUCER }]}
+                  />
+                  <Select
                     placeholder="备注筛选"
                     value={filterHasNote}
                     onChange={setFilterHasNote}
@@ -2538,13 +2561,14 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
                       { label: '无备注', value: 'no_note' },
                     ]}
                   />
-                  {(filterCity || filterPromptType || filterWebsite || filterHasNote) && (
+                  {(filterCity || filterPromptType || filterWebsite || filterProducer || filterHasNote) && (
                     <Button
                       type="link"
                       onClick={() => {
                         setFilterCity(undefined);
                         setFilterPromptType(undefined);
                         setFilterWebsite(undefined);
+                        setFilterProducer(undefined);
                         setFilterHasNote(undefined);
                       }}
                     >
@@ -2555,6 +2579,8 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
               </Col>
             </Row>
           </Card>
+
+          {producersError && <Alert type="error" showIcon title={producersError} style={{ marginBottom: 16 }} />}
 
           {/* 人工/AI Tab 切换（仅未生成页面） */}
           <Card style={{ borderRadius: 20 }}>
@@ -2583,6 +2609,7 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
                       refreshTasks={refreshTasks}
                       websites={websites}
                       prompts={prompts}
+                      producerName={producerName}
                     />
                   ),
                 },
@@ -2606,6 +2633,7 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
                       prompts={prompts}
                       onBatchRetry={handleBatchRetry}
                       onBatchSwitchToManual={handleBatchSwitchToManual}
+                      producerName={producerName}
                     />
                   ),
                 },

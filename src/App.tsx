@@ -29,6 +29,7 @@ import PromptManager from './components/PromptManager';
 import CorpusManager from './components/CorpusManager';
 import RankingImport from './components/RankingImport';
 import ArticleReview from './components/ArticleReview';
+import ContentProducerManager from './components/ContentProducerManager';
 import Settings from './components/Settings';
 import ErrorBoundary from './components/ErrorBoundary';
 import { supabase } from './supabase';
@@ -41,7 +42,7 @@ const { Title, Paragraph } = Typography;
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 
 // 子页面类型
-type CreatorSubPage = 'create' | 'ranking' | 'created' | 'websites' | 'overdue';
+type CreatorSubPage = 'create' | 'ranking' | 'created' | 'websites' | 'producers' | 'overdue';
 type WriterSubPage = 'prompts' | 'corpus' | 'draft' | 'review' | 'ready' | 'completed';
 type PublisherSubPage = 'tasks' | 'ready' | 'completed';
 type SettingsSubPage = 'general' | 'notifications';
@@ -64,6 +65,16 @@ CREATE TABLE tasks (
   generation_mode TEXT DEFAULT 'manual' CHECK (generation_mode IN ('manual', 'ai')),
   ai_status TEXT CHECK (ai_status IN ('pending', 'generating', 'completed', 'failed'))
 );
+
+CREATE TABLE content_producers (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+ALTER TABLE tasks ADD COLUMN content_producer_id UUID REFERENCES content_producers(id) ON DELETE RESTRICT;
+GRANT SELECT, INSERT, UPDATE ON content_producers TO anon, authenticated;
 
 -- 创建文章表
 CREATE TABLE articles (
@@ -236,6 +247,11 @@ function App() {
           label: '发布网站管理',
         },
         {
+          key: 'creator-producers',
+          icon: <EditOutlined />,
+          label: '生成者管理',
+        },
+        {
           key: 'creator-overdue',
           icon: <DeleteOutlined />,
           label: '删除逾期任务',
@@ -349,6 +365,8 @@ function App() {
             return <RankingImport />;
           case 'websites':
             return <WebsiteManager />;
+          case 'producers':
+            return <ContentProducerManager />;
           case 'overdue':
             return <TaskCreator defaultView="overdue" />;
           default:

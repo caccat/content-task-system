@@ -1,5 +1,7 @@
 # 内容生产与发布任务管理系统
 
+现有 Supabase 项目启用“生成者管理”前，在 SQL Editor 执行 [20261203_add_content_producers.sql](supabase/migrations/20261203_add_content_producers.sql)。未执行时人员名单会显示数据库错误，原有未分配任务仍可查看。
+
 基于 React + TypeScript + Supabase Realtime 的多角色内容任务协作平台。
 
 ## 功能特性

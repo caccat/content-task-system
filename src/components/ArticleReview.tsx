@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Card, DatePicker, Input, message, Modal, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, DatePicker, Input, message, Modal, Select, Space, Table, Tag, Typography } from 'antd';
 import { CheckCircleOutlined, EditOutlined, ReloadOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
 import { supabase } from '../supabase';
@@ -9,6 +9,8 @@ import { loadReviewArticle, loadReviewRecords, markReviewReady, saveReviewEdit, 
 import { articleTextBlocks, hashArticleContent, latestReview, reviewLabel, type ReviewRecord } from '../utils/articleReview';
 import RichTextEditor from './RichTextEditor';
 import ReviewHistory from './ReviewHistory';
+import { useContentProducers } from '../hooks/useContentProducers';
+import { matchesProducerAssignment, UNASSIGNED_PRODUCER } from '../utils/batchAssignments';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -18,6 +20,7 @@ interface ReviewTask {
   city: string;
   deadline: string;
   generation_mode: string;
+  content_producer_id?: string | null;
 }
 
 interface ReviewItem {
@@ -40,6 +43,7 @@ function detail(error: unknown) {
 
 export default function ArticleReview({ onStatusChange }: { onStatusChange?: () => void }) {
   const [selectedDate, setSelectedDate] = useState<Dayjs | null>(dayjs());
+  const [filterProducer, setFilterProducer] = useState<string | undefined>();
   const [items, setItems] = useState<ReviewItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -50,6 +54,7 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
   const [historyVersion, setHistoryVersion] = useState(0);
   const loadVersion = useRef(0);
   const { websites, error: websiteError } = useWebsites();
+  const { producers, error: producersError } = useContentProducers();
 
   const loadItems = useCallback(async () => {
     const version = ++loadVersion.current;
@@ -57,7 +62,7 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
     try {
       const tasks: ReviewTask[] = [];
       for (let offset = 0; ; offset += 1000) {
-        let query = supabase.from('tasks').select('id,city,deadline,generation_mode').order('created_at', { ascending: false }).range(offset, offset + 999);
+        let query = supabase.from('tasks').select('*').order('created_at', { ascending: false }).range(offset, offset + 999);
         if (selectedDate) query = query.eq('deadline', selectedDate.format('YYYY-MM-DD'));
         const { data, error: taskError } = await query;
         if (taskError) throw new Error(`读取任务失败：${detail(taskError)}`);
@@ -108,6 +113,8 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
     const timer = window.setTimeout(() => void loadItems(), 0);
     return () => window.clearTimeout(timer);
   }, [loadItems]);
+
+  const filteredItems = useMemo(() => items.filter(item => matchesProducerAssignment(item.task.content_producer_id, filterProducer)), [items, filterProducer]);
 
   const openArticle = async (id: string) => {
     try {
@@ -167,13 +174,14 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
   const columns = useMemo(() => [
     { title: '文章标题', dataIndex: 'content_head', width: 300, render: (value: string) => <Text ellipsis={{ tooltip: articleTextBlocks(value)[0] || '未识别标题' }} style={{ maxWidth: 280 }}>{articleTextBlocks(value)[0] || '未识别标题'}</Text> },
     { title: '地区', dataIndex: ['task', 'city'], width: 110 },
+    { title: '生成者', width: 120, render: (_: unknown, row: ReviewItem) => producers.find(person => person.id === row.task.content_producer_id)?.name || '未分配' },
     { title: '文章完成日期', dataIndex: ['task', 'deadline'], width: 135 },
     { title: '发布网站', dataIndex: 'website', width: 160, render: (value: string | null) => websites.find(site => site.id === value)?.name || value || '未设置' },
     { title: '文章状态', dataIndex: 'status', width: 110, render: (value: string) => <Tag color={value === 'ready' ? 'blue' : 'default'}>{value === 'ready' ? '准备发布' : '草稿'}</Tag> },
     { title: '审核状态', width: 220, render: (_: unknown, row: ReviewItem) => <Tag color={row.contentChanged ? 'orange' : latestReview(row.review)?.kind === 'feedback' ? 'gold' : 'blue'}>{reviewLabel(latestReview(row.review), row.contentChanged)}</Tag> },
     { title: '最近修改', dataIndex: 'updated_at', width: 170, render: (value: string) => dayjs(value).format('YYYY-MM-DD HH:mm') },
     { title: '操作', width: 100, fixed: 'right' as const, render: (_: unknown, row: ReviewItem) => <Button size="small" icon={<EditOutlined />} onClick={() => void openArticle(row.id)}>审核</Button> },
-  ], [websites]);
+  ], [websites, producers]);
 
   return <Space direction="vertical" style={{ width: '100%' }} size="middle">
     <Card>
@@ -181,13 +189,15 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
       <Text type="secondary">这里显示有正文且尚未发布的文章。提交修改意见后，文章仍在审核列表；内容生成者再次修改正文时会标为“待复审”。准备发布沿用现有流程。</Text>
       <div style={{ marginTop: 16 }}><Space wrap>
         <DatePicker value={selectedDate} onChange={setSelectedDate} allowClear placeholder="全部日期" />
+        <Select placeholder="筛选生成者" value={filterProducer} onChange={setFilterProducer} allowClear showSearch optionFilterProp="label" style={{ width: 180 }} options={[...producers.map(person => ({ value: person.id, label: `${person.name}${person.is_active ? '' : '（已停用）'}` })), { value: UNASSIGNED_PRODUCER, label: '未分配' }]} />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadItems()}>刷新审核列表</Button>
-        <Text>共 {items.length} 篇文章</Text>
+        <Text>共 {filteredItems.length} 篇文章</Text>
       </Space></div>
       {error && <Alert type="error" showIcon title={error} style={{ marginTop: 12 }} />}
       {websiteError && <Alert type="error" showIcon title={`读取网站名称失败：${websiteError}`} style={{ marginTop: 12 }} />}
+      {producersError && <Alert type="error" showIcon title={producersError} style={{ marginTop: 12 }} />}
     </Card>
-    <Card><Table<ReviewItem> rowKey="id" dataSource={items} loading={loading} columns={columns} pagination={{ pageSize: 20 }} scroll={{ x: 1300 }} locale={{ emptyText: '当前日期没有可审核的文章；清空日期可查看全部' }} /></Card>
+    <Card><Table<ReviewItem> rowKey="id" dataSource={filteredItems} loading={loading} columns={columns} pagination={{ pageSize: 20 }} scroll={{ x: 1400 }} locale={{ emptyText: '当前筛选没有可审核的文章；清空日期或生成者可查看全部' }} /></Card>
     <Modal title="审核文章" open={!!selectedArticle} onCancel={() => { if (!saving) setSelectedArticle(null); }} footer={null} width={1000} destroyOnHidden>
       {selectedArticle && <Space direction="vertical" style={{ width: '100%' }} size="middle">
         <Space><Tag color={selectedArticle.status === 'ready' ? 'blue' : 'default'}>{selectedArticle.status === 'ready' ? '准备发布' : '草稿'}</Tag><Text type="secondary">文章 ID：{selectedArticle.id}</Text></Space>

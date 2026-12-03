@@ -96,6 +96,7 @@ export interface Task {
   deadline: string;
   status: 'pending' | 'in_progress' | 'completed';
   created_by: string;
+  content_producer_id?: string | null;
   // 新增：生成模式
   generation_mode: 'manual' | 'ai';
   // 新增：AI生成状态
@@ -104,6 +105,14 @@ export interface Task {
   user_title?: string | null;
   // 新增：用户填写的额外要求（存数据库，替代localStorage）
   extra_requirement?: string | null;
+}
+
+export interface ContentProducer {
+  id: string;
+  name: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
 }
 
 export const CITIES = [
