@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Form, Input, Select, DatePicker, InputNumber, Button, Card, message, Space, Tabs, Table, Tag, Divider, Typography, Collapse, Modal, Empty, Row, Col, Badge, Popconfirm, Checkbox, DatePicker as AntDatePicker, Tooltip, Dropdown } from 'antd';
+import { Form, Input, Select, DatePicker, InputNumber, Button, Card, message, Space, Tabs, Table, Tag, Divider, Typography, Collapse, Modal, Empty, Row, Col, Badge, Popconfirm, Checkbox, DatePicker as AntDatePicker, Tooltip, Dropdown, Alert } from 'antd';
 import { PlusOutlined, MinusOutlined, DeleteOutlined, CopyOutlined, CheckCircleOutlined, SettingOutlined, EyeOutlined, CalendarOutlined, FilterOutlined, ExclamationCircleOutlined, ColumnHeightOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { useTasks } from '../hooks/useSupabase';
@@ -7,6 +7,8 @@ import { useWebsites } from '../hooks/useWebsites';
 import { usePrompts } from '../hooks/usePrompts';
 import { supabase } from '../supabase';
 import { CITIES, WEBSITES as DEFAULT_WEBSITES, type Article } from '../types';
+import { deadlineTargetsForGroups, updateTaskDeadlines, type DeadlineUpdateFailure } from '../utils/batchTaskDeadline';
+import { updateTaskDeadlineIfIncomplete } from '../services/batchTaskDeadline';
 
 const { TextArea } = Input;
 const { Text, Title } = Typography;
@@ -1451,7 +1453,7 @@ function ArticleDetailModal({
 }
 
 // 已创建任务列表
-function CreatedTasksList() {
+function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
   const { tasks, loading, error, refreshTasks, deleteTask } = useTasks();
   const [selectedDate, setSelectedDate] = useState<dayjs.Dayjs>(dayjs());
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
@@ -1470,6 +1472,13 @@ function CreatedTasksList() {
   // 批量修改提示词类型弹窗
   const [batchPromptTypeModalVisible, setBatchPromptTypeModalVisible] = useState(false);
   const [batchNewPromptType, setBatchNewPromptType] = useState<string>('');
+  const [batchDeadlineModalVisible, setBatchDeadlineModalVisible] = useState(false);
+  const [batchNewDeadline, setBatchNewDeadline] = useState<dayjs.Dayjs | null>(null);
+  const [batchDeadlineTargetIds, setBatchDeadlineTargetIds] = useState<string[]>([]);
+  const [batchDeadlineSkippedIds, setBatchDeadlineSkippedIds] = useState<string[]>([]);
+  const [batchDeadlineFailures, setBatchDeadlineFailures] = useState<DeadlineUpdateFailure[]>([]);
+  const [batchDeadlineUpdatedCount, setBatchDeadlineUpdatedCount] = useState(0);
+  const [batchDeadlineSaving, setBatchDeadlineSaving] = useState(false);
   const { websites: managedWebsites } = useWebsites();
   const promptTypes = usePromptTypes();
 
@@ -1856,6 +1865,61 @@ function CreatedTasksList() {
     }
   };
 
+  const openBatchDeadline = () => {
+    const { targetIds, skippedCompletedIds, missingIds } = deadlineTargetsForGroups(groupedStats, selectedRowKeys, filteredTasks);
+    if (missingIds.length) {
+      message.error(`${missingIds.length} 个任务未能在当前列表中找到，请刷新后再试`);
+      return;
+    }
+    if (!targetIds.length) {
+      message.info(skippedCompletedIds.length ? `选中的 ${skippedCompletedIds.length} 个任务均已发布完成，截止日期不会修改` : '当前筛选中没有可修改的任务');
+      return;
+    }
+    setBatchDeadlineTargetIds(targetIds);
+    setBatchDeadlineSkippedIds(skippedCompletedIds);
+    setBatchDeadlineFailures([]);
+    setBatchDeadlineUpdatedCount(0);
+    setBatchNewDeadline(null);
+    setBatchDeadlineModalVisible(true);
+  };
+
+  const handleBatchUpdateDeadline = async () => {
+    if (!batchNewDeadline?.isValid()) { message.warning('请选择新的截止日期'); return; }
+    const nextDeadline = batchNewDeadline.format('YYYY-MM-DD');
+    const expectedDeadline = selectedDate.format('YYYY-MM-DD');
+    if (nextDeadline === expectedDeadline) { message.warning('新截止日期与当前日期相同'); return; }
+    if (!batchDeadlineTargetIds.length) { message.warning('本次没有待修改的任务，请重新选择'); return; }
+
+    setBatchDeadlineSaving(true);
+    try {
+      const result = await updateTaskDeadlines(batchDeadlineTargetIds, nextDeadline, (taskId, deadline) =>
+        updateTaskDeadlineIfIncomplete(taskId, expectedDeadline, deadline));
+      const skippedIds = [...new Set([...batchDeadlineSkippedIds, ...result.skippedCompletedIds])];
+      const totalUpdated = batchDeadlineUpdatedCount + result.updatedIds.length;
+      setBatchDeadlineSkippedIds(skippedIds);
+      setBatchDeadlineUpdatedCount(totalUpdated);
+      await refreshTasks();
+      if (result.updatedIds.length) onTasksUpdated?.();
+
+      if (result.failures.length) {
+        setBatchDeadlineFailures(result.failures);
+        setBatchDeadlineTargetIds(result.failures.map(item => item.taskId));
+        message.warning(`已修改 ${totalUpdated} 个任务；${skippedIds.length} 个已发布完成任务跳过；${result.failures.length} 个失败，可在弹窗中重试`);
+      } else {
+        message.success(`已修改 ${totalUpdated} 个任务的截止日期；${skippedIds.length} 个已发布完成任务跳过`);
+        setBatchDeadlineModalVisible(false);
+        setBatchDeadlineTargetIds([]);
+        setBatchDeadlineFailures([]);
+        setSelectedRowKeys([]);
+        if (totalUpdated) setSelectedDate(batchNewDeadline);
+      }
+    } catch (cause) {
+      const errorText = cause instanceof Error ? cause.message : String(cause);
+      setBatchDeadlineFailures([{ taskId: '批次', error: errorText }]);
+      message.error(`批量修改截止日期失败：${errorText}`);
+    } finally { setBatchDeadlineSaving(false); }
+  };
+
   // CreatedTasksList 表格列定义
   const columns = [
     {
@@ -2019,6 +2083,13 @@ function CreatedTasksList() {
           onClick={() => setBatchPromptTypeModalVisible(true)}
         >
           批量修改提示词类型
+        </Button>
+        <Button
+          type="primary"
+          disabled={selectedRowKeys.length === 0 || batchDeadlineSaving}
+          onClick={openBatchDeadline}
+        >
+          批量修改截止日期
         </Button>
         <Popconfirm
           title="确定批量删除?"
@@ -2206,6 +2277,29 @@ function CreatedTasksList() {
           <Text type="secondary" style={{ fontSize: 12 }}>
             提示：将更新所选分组中所有任务的提示词类型
           </Text>
+        </Space>
+      </Modal>
+
+      <Modal
+        title="批量修改截止日期"
+        open={batchDeadlineModalVisible}
+        onCancel={() => { if (!batchDeadlineSaving) setBatchDeadlineModalVisible(false); }}
+        onOk={() => void handleBatchUpdateDeadline()}
+        okText={batchDeadlineFailures.length ? '重试失败任务' : '确认修改'}
+        okButtonProps={{ loading: batchDeadlineSaving, disabled: !batchNewDeadline || !batchDeadlineTargetIds.length }}
+        cancelButtonProps={{ disabled: batchDeadlineSaving }}
+        width={520}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Text>已选择 {selectedRowKeys.length} 个分组，当前筛选命中 <Text strong>{batchDeadlineTargetIds.length + batchDeadlineUpdatedCount}</Text> 个待修改任务；<Text strong>{batchDeadlineSkippedIds.length}</Text> 个已发布完成任务会跳过。</Text>
+          <Text type="secondary">仅修改当前状态、网站和提示词筛选中可见文章所属任务的截止日期。部分文章已发布但任务尚未全部完成的，仍会修改。</Text>
+          <div><Text strong>新截止日期：</Text><DatePicker value={batchNewDeadline} onChange={setBatchNewDeadline} format="YYYY-MM-DD" disabled={batchDeadlineSaving || batchDeadlineUpdatedCount > 0} /></div>
+          {batchDeadlineFailures.length > 0 && <Alert
+            type="error"
+            showIcon
+            title={`${batchDeadlineFailures.length} 个任务修改失败`}
+            description={<div style={{ maxHeight: 160, overflowY: 'auto' }}>{batchDeadlineFailures.map(item => <div key={item.taskId}>{item.taskId}：{item.error}</div>)}</div>}
+          />}
         </Space>
       </Modal>
     </Space>
@@ -2428,14 +2522,14 @@ function OverdueTasksDeleter() {
 }
 
 // 主组件
-export default function TaskCreator({ defaultView = 'create' }: { defaultView?: 'create' | 'created' | 'overdue' }) {
+export default function TaskCreator({ defaultView = 'create', onTasksUpdated }: { defaultView?: 'create' | 'created' | 'overdue'; onTasksUpdated?: () => void }) {
   return (
     <div style={{ width: '100%', padding: '24px' }}>
       <Card title="创建内容生产和发布任务" bordered={false}>
         {defaultView === 'create' ? (
           <CreateTaskPage />
         ) : defaultView === 'created' ? (
-          <CreatedTasksList />
+          <CreatedTasksList onTasksUpdated={onTasksUpdated} />
         ) : (
           <OverdueTasksDeleter />
         )}

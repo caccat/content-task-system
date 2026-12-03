@@ -344,7 +344,7 @@ function App() {
           case 'create':
             return <TaskCreator defaultView="create" />;
           case 'created':
-            return <TaskCreator defaultView="created" />;
+            return <TaskCreator defaultView="created" onTasksUpdated={() => setStatsRefreshVersion(version => version + 1)} />;
           case 'ranking':
             return <RankingImport />;
           case 'websites':
