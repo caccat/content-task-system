@@ -46,7 +46,8 @@ export function useContentProducers(enabled = true) {
     if (result.error) throw new Error(`保存生成者失败：${result.error.message}`);
     if (!result.data?.length) throw new Error('保存生成者失败：记录不存在或没有写入权限');
     cache = null;
-    await refreshProducers();
+    try { await refreshProducers(); }
+    catch (cause) { throw new Error(`生成者已保存，但刷新名单失败：${cause instanceof Error ? cause.message : String(cause)}`); }
   };
 
   const setProducerActive = async (id: string, isActive: boolean) => {
@@ -55,7 +56,8 @@ export function useContentProducers(enabled = true) {
     if (updateError) throw new Error(`修改生成者状态失败：${updateError.message}`);
     if (!data?.length) throw new Error('修改生成者状态失败：记录不存在或没有写入权限');
     cache = null;
-    await refreshProducers();
+    try { await refreshProducers(); }
+    catch (cause) { throw new Error(`生成者状态已修改，但刷新名单失败：${cause instanceof Error ? cause.message : String(cause)}`); }
   };
 
   return { producers, loading, error, refreshProducers, saveProducer, setProducerActive };
