@@ -16,7 +16,7 @@ import { loadReviewRecords } from '../services/articleReview';
 import { latestReview, type ReviewRecord } from '../utils/articleReview';
 import ReviewHistory from './ReviewHistory';
 import { useContentProducers } from '../hooks/useContentProducers';
-import { matchesProducerAssignment, UNASSIGNED_PRODUCER } from '../utils/batchAssignments';
+import { articleProducerId, matchesProducerAssignment, taskMatchesProducer, taskProducerIds, UNASSIGNED_PRODUCER } from '../utils/batchAssignments';
 
 const { Text, Title } = Typography;
 const { TabPane } = Tabs;
@@ -508,8 +508,9 @@ const StatusTag = ({ status, aiStatus }: { status: string; aiStatus?: string | n
 };
 
 // 文章编辑器组件
-function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; visible: boolean; onClose: () => void }) {
+function ArticleEditor({ task, visible, onClose, filterProducer, producerName }: { task: TaskWithArticles; visible: boolean; onClose: () => void; filterProducer?: string; producerName: (id: string | null | undefined) => string }) {
   const { articles, updateArticle, loading, refreshArticles } = useArticles(task.id);
+  const visibleArticles = articles.filter(article => matchesProducerAssignment(articleProducerId(task.content_producer_id, article), filterProducer));
   const [reviewRecords, setReviewRecords] = useState<Map<string, ReviewRecord>>(new Map());
   const [reviewLoadError, setReviewLoadError] = useState<string | null>(null);
   const [editingArticle, setEditingArticle] = useState<Article | null>(null);
@@ -529,13 +530,13 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
   }, [visible, refreshArticles]);
 
   useEffect(() => {
-    if (!visible || !articles.length) return;
+    if (!visible || !visibleArticles.length) return;
     let active = true;
-    loadReviewRecords(articles.map(article => article.id))
+    loadReviewRecords(visibleArticles.map(article => article.id))
       .then(records => { if (active) { setReviewRecords(records); setReviewLoadError(null); } })
       .catch(error => { if (active) setReviewLoadError(`读取审核意见失败：${error instanceof Error ? error.message : String(error)}`); });
     return () => { active = false; };
-  }, [visible, articles]);
+  }, [visible, articles, filterProducer]);
 
   // 【核心】当 editingArticle 变化时，从文章对象自身设置内容（不依赖 articles 数组）
   // 使用 editingArticleIdRef 防止重复设置
@@ -730,7 +731,7 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
       {reviewLoadError && <Alert type="error" showIcon title={reviewLoadError} style={{ marginBottom: 12 }} />}
       <List
         loading={loading}
-        dataSource={articles}
+        dataSource={visibleArticles}
         locale={{ emptyText: '暂无文章，请检查任务是否正确创建' }}
         renderItem={(article, index) => (
           <List.Item
@@ -776,6 +777,7 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
               description={
                 <Space>
                   <StatusTag status={article.status} />
+                  <Tag color="cyan">{producerName(articleProducerId(task.content_producer_id, article))}</Tag>
                   {latestReview(reviewRecords.get(article.id))?.kind === 'feedback' && <Tag color="orange">有审核修改意见</Tag>}
                   {latestReview(reviewRecords.get(article.id))?.kind === 'edit' && <Tag color="blue">审核修改了正文</Tag>}
                   {article.content && (
@@ -793,7 +795,7 @@ function ArticleEditor({ task, visible, onClose }: { task: TaskWithArticles; vis
       {/* key 强制每次打开不同文章时完整重建 Modal 和编辑器，避免状态残留 */}
       <Modal
         key={editingArticle?.id || 'article-editor'}
-        title={`编辑文章 ${editingArticle && articles ? articles.findIndex(a => a.id === editingArticle.id) + 1 : ''}`}
+        title={`编辑文章 ${editingArticle ? visibleArticles.findIndex(a => a.id === editingArticle.id) + 1 : ''}`}
         open={!!editingArticle}
         onCancel={() => setEditingArticle(null)}
         onOk={handleSave}
@@ -945,7 +947,7 @@ function ManualGenerateSection({
       key: 'city',
       width: 100,
     },
-    { title: '生成者', dataIndex: 'content_producer_id', key: 'content_producer_id', width: 110, render: (id: string | null) => producerName(id) },
+    { title: '生成者', key: 'content_producer_id', width: 110, render: (_: unknown, task: TaskWithArticles) => taskProducerIds(task).map(producerName).join('、') },
     {
       title: '提示词类型',
       dataIndex: 'prompt_type',
@@ -1220,7 +1222,7 @@ function AiGenerateSection({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <Space>
             <Text strong style={{ fontSize: 16 }}>{task.city}</Text>
-            <Tag color="cyan">{producerName(task.content_producer_id)}</Tag>
+            <Tag color="cyan">{taskProducerIds(task).map(producerName).join('、')}</Tag>
             {isRankingTask(task.created_by) && <Tag color="purple">排名分析表</Tag>}
             {getWebsiteLabels(task.websites).map((site, idx) => (
               <Tag key={idx} color="green">{site}</Tag>
@@ -1737,7 +1739,7 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
       if (filterCity && task.city !== filterCity) return false;
       if (filterPromptType && task.prompt_type !== filterPromptType) return false;
       if (filterWebsite && (!task.websites || !task.websites.includes(filterWebsite))) return false;
-      if (!matchesProducerAssignment(task.content_producer_id, filterProducer)) return false;
+      if (!taskMatchesProducer(task, filterProducer)) return false;
       // 备注筛选
       if (filterHasNote === 'has_note' && !task.writing_suggestions) return false;
       if (filterHasNote === 'no_note' && task.writing_suggestions) return false;
@@ -1758,7 +1760,7 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
       if (filterCity && !(isRankingTask(task.created_by) ? task.city.split('、').includes(filterCity) : task.city === filterCity)) return false;
       if (filterPromptType && task.prompt_type !== filterPromptType) return false;
       if (filterWebsite && (!task.websites || !task.websites.includes(filterWebsite))) return false;
-      if (!matchesProducerAssignment(task.content_producer_id, filterProducer)) return false;
+      if (!taskMatchesProducer(task, filterProducer)) return false;
       // 备注筛选
       if (filterHasNote === 'has_note' && !task.writing_suggestions) return false;
       if (filterHasNote === 'no_note' && task.writing_suggestions) return false;
@@ -2725,6 +2727,8 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
           task={selectedTask}
           visible={!!selectedTask}
           onClose={() => setSelectedTask(null)}
+          filterProducer={defaultStatus === 'draft' ? filterProducer : undefined}
+          producerName={producerName}
         />
       )}
     </div>

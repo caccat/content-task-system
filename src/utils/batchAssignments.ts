@@ -5,10 +5,62 @@ export interface AssignmentTask {
 
 export const UNASSIGNED_PRODUCER = '__unassigned__';
 
+export interface AssignedArticle {
+  content_producer_id?: string | null;
+  status: string;
+  has_content?: boolean;
+}
+
+export function articleProducerId(taskProducerId: string | null | undefined, article: Pick<AssignedArticle, 'content_producer_id'>) {
+  return article.content_producer_id ?? taskProducerId ?? null;
+}
+
+export function isBlankDraftArticle(article: AssignedArticle) {
+  // has_content 是数据库根据完整正文生成的字段；列表里的 content_head 只是摘要。
+  return article.status === 'draft' && article.has_content === false;
+}
+
+export interface ProducerAssignmentFailure {
+  articleId: string;
+  error: string;
+}
+
+export async function updateArticleProducerAssignments(
+  articleIds: string[],
+  producerId: string,
+  updateOne: (articleId: string, producerId: string) => Promise<'updated' | 'skipped_changed'>,
+): Promise<{ updatedIds: string[]; skippedIds: string[]; failures: ProducerAssignmentFailure[] }> {
+  const updatedIds: string[] = [];
+  const skippedIds: string[] = [];
+  const failures: ProducerAssignmentFailure[] = [];
+  // 每批最多 4 个请求；单条失败不妨碍其余文章，失败项可再次重试。
+  for (let offset = 0; offset < articleIds.length; offset += 4) {
+    const batch = articleIds.slice(offset, offset + 4);
+    const results = await Promise.allSettled(batch.map(id => updateOne(id, producerId)));
+    results.forEach((result, index) => {
+      const id = batch[index];
+      if (result.status === 'rejected') {
+        failures.push({ articleId: id, error: result.reason instanceof Error ? result.reason.message : String(result.reason) });
+      } else if (result.value === 'updated') updatedIds.push(id);
+      else skippedIds.push(id);
+    });
+  }
+  return { updatedIds, skippedIds, failures };
+}
+
 export function matchesProducerAssignment(assignedId: string | null | undefined, selectedId: string | undefined) {
   if (!selectedId) return true;
   if (selectedId === UNASSIGNED_PRODUCER) return !assignedId;
   return assignedId === selectedId;
+}
+
+export function taskProducerIds(task: { content_producer_id?: string | null; articles: Array<Pick<AssignedArticle, 'content_producer_id'>> }) {
+  if (!task.articles.length) return [task.content_producer_id ?? null];
+  return [...new Set(task.articles.map(article => articleProducerId(task.content_producer_id, article)))];
+}
+
+export function taskMatchesProducer(task: { content_producer_id?: string | null; articles: Array<Pick<AssignedArticle, 'content_producer_id'>> }, selectedId: string | undefined) {
+  return taskProducerIds(task).some(id => matchesProducerAssignment(id, selectedId));
 }
 
 export function validateBatchAssignmentTargets(tasks: AssignmentTask[], websiteIds: Set<string>, activeProducerIds: Set<string>) {

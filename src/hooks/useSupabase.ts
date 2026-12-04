@@ -51,7 +51,7 @@ export function invalidateTasksCache() {
 }
 
 // 文章列表轻量字段（不含全文 content，改用 content_head 摘要，大幅减少传输量）
-const ARTICLE_LIST_COLUMNS = 'id, task_id, status, website, notes, published_at, published_by, published_url, media_published_at, created_at, updated_at, content_head';
+const ARTICLE_LIST_COLUMNS = 'id, task_id, status, website, notes, published_at, published_by, published_url, media_published_at, created_at, updated_at, content_head, has_content, content_producer_id';
 
 export function useTasks() {
   const [tasks, setTasks] = useState<TaskWithArticles[]>(() => tasksCache?.data || []);
@@ -87,34 +87,23 @@ export function useTasks() {
           batches.push(taskIds.slice(i, i + BATCH_SIZE));
         }
         const results = await Promise.all(batches.map(async (batch, idx) => {
-          try {
-            const { data: batchArticles, error: batchError } = await supabase
-              .from('articles')
-              .select(ARTICLE_LIST_COLUMNS)
-              .in('task_id', batch);
+          const { data: batchArticles, error: batchError } = await supabase
+            .from('articles')
+            .select(ARTICLE_LIST_COLUMNS)
+            .in('task_id', batch);
 
-            if (batchError) {
-              console.error(`[useTasks] 文章查询批次失败 (批次${idx + 1}/${batches.length}):`, batchError);
-              return [] as any[];
-            }
-            return batchArticles || [];
-          } catch (err) {
-            console.error(`[useTasks] 文章查询异常 (批次${idx + 1}/${batches.length}):`, err);
-            return [] as any[];
+          if (batchError) {
+            throw new Error(`读取文章失败（批次 ${idx + 1}/${batches.length}）：${batchError.message}`);
           }
+          return batchArticles || [];
         }));
         results.forEach(r => { allArticles = allArticles.concat(r); });
       }
       // 用摘要列填充 content，保证列表页的真值判断 / 标题提取 / 前置预览逻辑不变
       const articlesData = allArticles.map(a => ({ ...a, content: a.content_head ?? '' }));
 
-      // 无论成功失败都继续显示任务
-      if (!articlesData) {
-        console.warn('[useTasks] 文章数据获取失败，以空数组继续显示任务');
-      }
-
       const tasksWithArticles: TaskWithArticles[] = tasksData.map(task => {
-        const taskArticles = (articlesData || []).filter(a => a.task_id === task.id);
+        const taskArticles = articlesData.filter(a => a.task_id === task.id);
         return {
           ...task,
           articles: taskArticles,

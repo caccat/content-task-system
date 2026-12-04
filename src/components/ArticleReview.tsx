@@ -10,7 +10,7 @@ import { articleTextBlocks, hashArticleContent, latestReview, reviewLabel, type 
 import RichTextEditor from './RichTextEditor';
 import ReviewHistory from './ReviewHistory';
 import { useContentProducers } from '../hooks/useContentProducers';
-import { matchesProducerAssignment, UNASSIGNED_PRODUCER } from '../utils/batchAssignments';
+import { articleProducerId, matchesProducerAssignment, UNASSIGNED_PRODUCER } from '../utils/batchAssignments';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -26,6 +26,7 @@ interface ReviewTask {
 interface ReviewItem {
   id: string;
   task_id: string;
+  content_producer_id?: string | null;
   status: 'draft' | 'ready';
   website: string | null;
   content_head: string;
@@ -75,7 +76,7 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
         const taskIds = tasks.slice(offset, offset + 20).map(task => task.id);
         for (let page = 0; ; page += 1000) {
           const { data, error: articleError } = await supabase.from('articles')
-            .select('id,task_id,status,website,content_head,updated_at')
+            .select('id,task_id,status,website,content_head,content_producer_id,updated_at')
             .in('task_id', taskIds).in('status', ['draft', 'ready']).eq('has_content', true)
             .order('created_at', { ascending: false }).range(page, page + 999);
           if (articleError) throw new Error(`读取待审核文章失败：${detail(articleError)}`);
@@ -114,7 +115,7 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
     return () => window.clearTimeout(timer);
   }, [loadItems]);
 
-  const filteredItems = useMemo(() => items.filter(item => matchesProducerAssignment(item.task.content_producer_id, filterProducer)), [items, filterProducer]);
+  const filteredItems = useMemo(() => items.filter(item => matchesProducerAssignment(articleProducerId(item.task.content_producer_id, item), filterProducer)), [items, filterProducer]);
 
   const openArticle = async (id: string) => {
     try {
@@ -174,7 +175,7 @@ export default function ArticleReview({ onStatusChange }: { onStatusChange?: () 
   const columns = useMemo(() => [
     { title: '文章标题', dataIndex: 'content_head', width: 300, render: (value: string) => <Text ellipsis={{ tooltip: articleTextBlocks(value)[0] || '未识别标题' }} style={{ maxWidth: 280 }}>{articleTextBlocks(value)[0] || '未识别标题'}</Text> },
     { title: '地区', dataIndex: ['task', 'city'], width: 110 },
-    { title: '生成者', width: 120, render: (_: unknown, row: ReviewItem) => producers.find(person => person.id === row.task.content_producer_id)?.name || '未分配' },
+    { title: '生成者', width: 120, render: (_: unknown, row: ReviewItem) => producers.find(person => person.id === articleProducerId(row.task.content_producer_id, row))?.name || '未分配' },
     { title: '文章完成日期', dataIndex: ['task', 'deadline'], width: 135 },
     { title: '发布网站', dataIndex: 'website', width: 160, render: (value: string | null) => websites.find(site => site.id === value)?.name || value || '未设置' },
     { title: '文章状态', dataIndex: 'status', width: 110, render: (value: string) => <Tag color={value === 'ready' ? 'blue' : 'default'}>{value === 'ready' ? '准备发布' : '草稿'}</Tag> },

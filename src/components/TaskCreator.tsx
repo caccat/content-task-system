@@ -10,7 +10,8 @@ import { CITIES, WEBSITES as DEFAULT_WEBSITES, type Article } from '../types';
 import { deadlineTargetsForGroups, updateTaskDeadlines, type DeadlineUpdateFailure } from '../utils/batchTaskDeadline';
 import { updateTaskDeadlineIfIncomplete } from '../services/batchTaskDeadline';
 import { useContentProducers } from '../hooks/useContentProducers';
-import { buildBatchTasks, summarizeBatchAssignments, validateBatchAssignmentTargets } from '../utils/batchAssignments';
+import { articleProducerId, buildBatchTasks, isBlankDraftArticle, summarizeBatchAssignments, updateArticleProducerAssignments, validateBatchAssignmentTargets, type ProducerAssignmentFailure } from '../utils/batchAssignments';
+import { reassignBlankDraftArticle, requireActiveProducer } from '../services/articleProducer';
 
 const { TextArea } = Input;
 const { Text, Title } = Typography;
@@ -1515,8 +1516,14 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
   const [batchDeadlineFailures, setBatchDeadlineFailures] = useState<DeadlineUpdateFailure[]>([]);
   const [batchDeadlineUpdatedCount, setBatchDeadlineUpdatedCount] = useState(0);
   const [batchDeadlineSaving, setBatchDeadlineSaving] = useState(false);
+  const [producerEditGroup, setProducerEditGroup] = useState<{ title: string; articles: Article[] } | null>(null);
+  const [producerSelectedIds, setProducerSelectedIds] = useState<React.Key[]>([]);
+  const [producerTargetId, setProducerTargetId] = useState<string>();
+  const [producerSaving, setProducerSaving] = useState(false);
+  const [producerFailures, setProducerFailures] = useState<ProducerAssignmentFailure[]>([]);
   const { websites: managedWebsites } = useWebsites();
   const promptTypes = usePromptTypes();
+  const { producers, loading: producersLoading, error: producersError } = useContentProducers();
 
   // 如果有错误，显示错误信息
   if (error) {
@@ -1956,6 +1963,49 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
     } finally { setBatchDeadlineSaving(false); }
   };
 
+  const openProducerEdit = (record: { city: string; promptType: string; articles: Article[] }) => {
+    const eligible = record.articles.filter(isBlankDraftArticle);
+    if (!eligible.length) {
+      message.info('当前筛选下没有未生成且正文空白的文章');
+      return;
+    }
+    setProducerEditGroup({ title: `${record.city} · ${getPromptTypeName(record.promptType)}`, articles: eligible });
+    setProducerSelectedIds([]);
+    setProducerTargetId(undefined);
+    setProducerFailures([]);
+  };
+
+  const saveProducerEdit = async () => {
+    if (!producerEditGroup || !producerSelectedIds.length) { message.warning('请先勾选文章'); return; }
+    if (!producerTargetId) { message.warning('请选择新的生成者'); return; }
+    if (producersError) { message.error(producersError); return; }
+    const ids = producerSelectedIds.map(String).filter(id => producerEditGroup.articles.some(article => article.id === id));
+    if (!ids.length) { message.warning('所选文章已不在当前列表，请重新选择'); return; }
+    setProducerSaving(true);
+    try {
+      await requireActiveProducer(producerTargetId);
+      const originalById = new Map(producerEditGroup.articles.map(article => [article.id, article.content_producer_id ?? null]));
+      const result = await updateArticleProducerAssignments(ids, producerTargetId, (id, targetId) =>
+        reassignBlankDraftArticle(id, targetId, originalById.get(id) ?? null));
+      setProducerFailures(result.failures);
+      if (result.updatedIds.length || result.skippedIds.length) {
+        await refreshTasks();
+      }
+      if (result.updatedIds.length) onTasksUpdated?.();
+      const remaining = new Set(result.failures.map(failure => failure.articleId));
+      setProducerEditGroup(previous => previous && ({ ...previous, articles: previous.articles.filter(article => !ids.includes(article.id) || remaining.has(article.id)) }));
+      setProducerSelectedIds(result.failures.map(failure => failure.articleId));
+      if (result.failures.length) {
+        message.warning(`已修改 ${result.updatedIds.length} 篇；${result.skippedIds.length} 篇内容、状态或归属已变化而跳过；${result.failures.length} 篇失败，可重试`);
+      } else {
+        setProducerEditGroup(null);
+        message.success(`已修改 ${result.updatedIds.length} 篇文章的生成者${result.skippedIds.length ? `；${result.skippedIds.length} 篇已变化，未修改` : ''}`);
+      }
+    } catch (cause) {
+      message.error(`修改生成者失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally { setProducerSaving(false); }
+  };
+
   // CreatedTasksList 表格列定义
   const columns = [
     {
@@ -2010,7 +2060,7 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
     {
       title: '操作',
       key: 'action',
-      width: 80,
+      width: 170,
       render: (_: any, record: any) => {
         const tasksToEdit = filteredTasks.filter(
           t => t.city === record.city && t.prompt_type === record.promptType
@@ -2018,6 +2068,9 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
         
         return (
           <Space size="small">
+            <Button type="link" size="small" disabled={!record.articles.some(isBlankDraftArticle)} onClick={() => openProducerEdit(record)}>
+              修改生成者
+            </Button>
             <Popconfirm
               title="确定删除?"
               description={`删除 ${record.city} 的 ${record.total} 篇文章`}
@@ -2169,6 +2222,51 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
         onEdit={handleEditArticle}
         managedWebsites={managedWebsites}
       />
+
+      <Modal
+        title={`逐篇修改生成者 · ${producerEditGroup?.title || ''}`}
+        open={!!producerEditGroup}
+        onCancel={() => { if (!producerSaving) setProducerEditGroup(null); }}
+        onOk={saveProducerEdit}
+        okText={producerFailures.length ? '重试失败文章' : '确认修改'}
+        okButtonProps={{ loading: producerSaving, disabled: !producerSelectedIds.length || !producerTargetId || !!producersError }}
+        cancelButtonProps={{ disabled: producerSaving }}
+        width={850}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Text type="secondary">仅列出当前筛选下处于未生成且正文空白的文章。逐篇勾选后修改生成者；正文或状态在保存前发生变化的文章会跳过。</Text>
+          {producersError && <Alert type="error" showIcon title={producersError} />}
+          {producerFailures.length > 0 && <Alert type="error" showIcon title={`${producerFailures.length} 篇修改失败`} description={producerFailures.map(item => <div key={item.articleId}>{item.articleId.slice(0, 8)}：{item.error}</div>)} />}
+          <Select
+            placeholder="选择新的生成者"
+            value={producerTargetId}
+            onChange={setProducerTargetId}
+            loading={producersLoading}
+            disabled={producerSaving || !!producersError}
+            showSearch
+            optionFilterProp="label"
+            style={{ width: 240 }}
+            options={producers.filter(person => person.is_active).map(person => ({ value: person.id, label: person.name }))}
+          />
+          <Table
+            size="small"
+            rowKey="id"
+            pagination={{ pageSize: 10 }}
+            dataSource={producerEditGroup?.articles || []}
+            rowSelection={{ selectedRowKeys: producerSelectedIds, onChange: setProducerSelectedIds, getCheckboxProps: () => ({ disabled: producerSaving }) }}
+            columns={[
+              { title: '文章 ID', dataIndex: 'id', render: (id: string) => id.slice(0, 8) },
+              { title: '发布网站', dataIndex: 'website', render: (id: string | null) => managedWebsites.find(site => site.id === id)?.name || id || '未设置' },
+              { title: '备注', dataIndex: 'notes', ellipsis: true, render: (note: string | null) => note || '-' },
+              { title: '当前生成者', render: (_: unknown, article: Article) => {
+                const task = filteredTasks.find(item => item.id === article.task_id);
+                const id = articleProducerId(task?.content_producer_id, article);
+                return producers.find(person => person.id === id)?.name || '未分配';
+              } },
+            ]}
+          />
+        </Space>
+      </Modal>
 
       {/* 编辑任务弹窗 */}
       <Modal

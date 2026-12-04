@@ -11,6 +11,8 @@ export interface Article {
   updated_at: string;
   task_id: string;
   content: string;
+  has_content?: boolean;
+  content_producer_id?: string | null;
   status: 'draft' | 'ready' | 'published';
   published_at: string | null;
   published_by: string | null;

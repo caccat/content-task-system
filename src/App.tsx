@@ -82,6 +82,7 @@ CREATE TABLE articles (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
   task_id UUID REFERENCES tasks(id) ON DELETE CASCADE,
+  content_producer_id UUID REFERENCES content_producers(id) ON DELETE RESTRICT,
   content TEXT DEFAULT '',
   status TEXT DEFAULT 'draft' CHECK (status IN ('draft', 'ready', 'published')),
   published_at TIMESTAMP WITH TIME ZONE,
@@ -98,6 +99,7 @@ CREATE TABLE settings (
 
 -- 创建索引
 CREATE INDEX idx_articles_task_id ON articles(task_id);
+CREATE INDEX idx_articles_content_producer_id ON articles(content_producer_id);
 CREATE INDEX idx_tasks_status ON tasks(status);
 CREATE INDEX idx_tasks_generation_mode ON tasks(generation_mode);
 CREATE INDEX idx_tasks_ai_status ON tasks(ai_status);

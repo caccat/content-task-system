@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildBatchTasks, matchesProducerAssignment, summarizeBatchAssignments, UNASSIGNED_PRODUCER, validateBatchAssignmentTargets } from '../../src/utils/batchAssignments.ts';
+import { articleProducerId, buildBatchTasks, isBlankDraftArticle, matchesProducerAssignment, summarizeBatchAssignments, taskMatchesProducer, taskProducerIds, UNASSIGNED_PRODUCER, updateArticleProducerAssignments, validateBatchAssignmentTargets } from '../../src/utils/batchAssignments.ts';
 
 test('batch preview matches created tasks when one website is split between producers', () => {
   const tasks = buildBatchTasks([{ city: '上海', deadline: { format: () => '2026-12-10' }, promptTypeConfigs: {
@@ -42,4 +42,36 @@ test('batch creation rejects missing websites and a producer disabled after prev
   assert.equal(validateBatchAssignmentTargets(tasks, new Set(), new Set(['alice'])), '有任务未选择有效的发布网站');
   assert.equal(validateBatchAssignmentTargets(tasks, new Set(['site-a']), new Set()), '有任务未选择启用中的生成者，请在网站配置中补全');
   assert.equal(validateBatchAssignmentTargets(tasks, new Set(['site-a']), new Set(['alice'])), null);
+});
+
+test('per-article producer overrides the task while historical articles inherit it', () => {
+  const task = { content_producer_id: 'alice', articles: [{ content_producer_id: null }, { content_producer_id: 'bob' }] };
+  assert.equal(articleProducerId(task.content_producer_id, task.articles[0]), 'alice');
+  assert.equal(articleProducerId(task.content_producer_id, task.articles[1]), 'bob');
+  assert.deepEqual(taskProducerIds(task), ['alice', 'bob']);
+  assert.equal(taskMatchesProducer(task, 'bob'), true);
+  assert.equal(taskMatchesProducer(task, 'carol'), false);
+  assert.equal(taskMatchesProducer({ content_producer_id: null, articles: [] }, UNASSIGNED_PRODUCER), true);
+});
+
+test('only draft articles with an empty full body are eligible for reassignment', () => {
+  assert.equal(isBlankDraftArticle({ status: 'draft', has_content: false }), true);
+  assert.equal(isBlankDraftArticle({ status: 'draft', has_content: true }), false);
+  assert.equal(isBlankDraftArticle({ status: 'ready', has_content: false }), false);
+  assert.equal(isBlankDraftArticle({ status: 'published', has_content: false }), false);
+  assert.equal(isBlankDraftArticle({ status: 'draft' }), false);
+});
+
+test('per-article reassignment keeps changed and failed articles visible for retry', async () => {
+  const called: string[] = [];
+  const result = await updateArticleProducerAssignments(['one', 'two', 'three'], 'bob', async (articleId, producerId) => {
+    called.push(`${articleId}:${producerId}`);
+    if (articleId === 'two') return 'skipped_changed';
+    if (articleId === 'three') throw new Error('database unavailable');
+    return 'updated';
+  });
+  assert.deepEqual(called, ['one:bob', 'two:bob', 'three:bob']);
+  assert.deepEqual(result, {
+    updatedIds: ['one'], skippedIds: ['two'], failures: [{ articleId: 'three', error: 'database unavailable' }],
+  });
 });
