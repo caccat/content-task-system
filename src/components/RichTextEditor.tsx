@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Modal, Button, Space, Tabs, message, Tooltip } from 'antd';
 import { 
   EyeOutlined, 
@@ -18,6 +18,7 @@ import {
   ArrowRightOutlined
 } from '@ant-design/icons';
 import { markdownToHtml, isMarkdown, countMarkdownHeadings, htmlToPlainText } from '../utils/markdown';
+import { countArticleCharacters } from '../utils/articleWordCount';
 
 interface RichTextEditorProps {
   value: string;
@@ -46,6 +47,7 @@ export default function RichTextEditor({ value, onChange, placeholder }: RichTex
   const lastSaveTimeRef = useRef(0);
   // 记录已做过 Markdown 兜底转换的内容，避免重复转换
   const convertedValueRef = useRef<string | null>(null);
+  const articleWordCount = useMemo(() => countArticleCharacters(htmlToPlainText(value)), [value]);
 
   useEffect(() => {
     setMounted(true);
@@ -522,6 +524,9 @@ export default function RichTextEditor({ value, onChange, placeholder }: RichTex
         defaultActiveKey="edit"
         items={items}
       />
+      <div role="status" aria-live="polite" style={{ textAlign: 'right', color: '#666', fontSize: 12 }}>
+        字数：{articleWordCount}（不含空白和 HTML 标签）
+      </div>
 
       {/* 渲染预览 Modal */}
       <Modal
