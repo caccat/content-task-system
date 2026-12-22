@@ -17,6 +17,8 @@ import { latestReview, type ReviewRecord } from '../utils/articleReview';
 import ReviewHistory from './ReviewHistory';
 import { useContentProducers } from '../hooks/useContentProducers';
 import { articleProducerId, matchesProducerAssignment, taskMatchesProducer, taskProducerIds, UNASSIGNED_PRODUCER } from '../utils/batchAssignments';
+import { matchesReadyTaskFilters, readyTaskFilterOptions, readyTaskProducerIds, readyTaskWebsiteIds } from '../utils/readyTaskFilters';
+import { markReadyArticlePublished } from '../services/readyPublication';
 
 const { Text, Title } = Typography;
 const { TabPane } = Tabs;
@@ -960,9 +962,9 @@ function ManualGenerateSection({
       dataIndex: 'websites',
       key: 'websites',
       width: 200,
-      render: (websites: string[]) => (
+      render: (websiteIds: string[]) => (
         <Space wrap>
-          {getWebsiteLabels(websites).map((site, idx) => (
+          {getWebsiteLabels(websiteIds).map((site, idx) => (
             <Tag key={idx} color="green">{site}</Tag>
           ))}
         </Space>
@@ -1399,6 +1401,8 @@ function ReadyPublishSection({
   onDeleteTask,
   websites,
   prompts,
+  producerName,
+  onMarkPublished,
 }: {
   tasks: TaskWithArticles[];
   loading: boolean;
@@ -1406,7 +1410,30 @@ function ReadyPublishSection({
   onDeleteTask: (task: TaskWithArticles, e: React.MouseEvent) => void;
   websites: any[];
   prompts: any[];
+  producerName: (id: string | null | undefined) => string;
+  onMarkPublished: (taskId: string, articleId: string) => Promise<void>;
 }) {
+  const [publishingTaskId, setPublishingTaskId] = useState<string | null>(null);
+  const [publishingArticleId, setPublishingArticleId] = useState<string | null>(null);
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const publishingTask = tasks.find(task => task.id === publishingTaskId);
+  const pendingArticles = publishingTask?.articles.filter(article => article.status === 'ready') || [];
+
+  const publishOne = async (taskId: string, articleId: string) => {
+    setPublishingArticleId(articleId);
+    setPublishError(null);
+    try {
+      await onMarkPublished(taskId, articleId);
+      message.success('文章已标记为已发布');
+      setPublishingTaskId(null);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      setPublishError(detail);
+      message.error(detail);
+    } finally {
+      setPublishingArticleId(null);
+    }
+  };
   const getWebsiteLabels = (websiteIds: string[]) => {
     if (websites.length === 0) return [];
     return websiteIds.map(w => {
@@ -1428,6 +1455,12 @@ function ReadyPublishSection({
       width: 100,
     },
     {
+      title: '生成者',
+      key: 'producer',
+      width: 130,
+      render: (_: unknown, record: TaskWithArticles) => readyTaskProducerIds(record).map(producerName).join('、'),
+    },
+    {
       title: '提示词类型',
       dataIndex: 'prompt_type',
       key: 'prompt_type',
@@ -1439,9 +1472,9 @@ function ReadyPublishSection({
       dataIndex: 'websites',
       key: 'websites',
       width: 200,
-      render: (websites: string[]) => (
+      render: (_websiteIds: string[], record: TaskWithArticles) => (
         <Space wrap>
-          {getWebsiteLabels(websites).map((site, idx) => (
+          {getWebsiteLabels(readyTaskWebsiteIds(record)).map((site, idx) => (
             <Tag key={idx} color="green">{site}</Tag>
           ))}
         </Space>
@@ -1470,7 +1503,7 @@ function ReadyPublishSection({
     {
       title: '操作',
       key: 'action',
-      width: 150,
+      width: 240,
       render: (_: any, record: TaskWithArticles) => (
         <Space>
           <Button
@@ -1480,6 +1513,13 @@ function ReadyPublishSection({
             size="small"
           >
             编辑
+          </Button>
+          <Button
+            size="small"
+            disabled={!record.articles.some(article => article.status === 'ready')}
+            onClick={() => { setPublishError(null); setPublishingTaskId(record.id); }}
+          >
+            标记已发布
           </Button>
           <Popconfirm
             title="确认删除"
@@ -1508,6 +1548,48 @@ function ReadyPublishSection({
         rowKey="id"
         locale={{ emptyText: '暂无待发布的任务' }}
       />
+      <Modal
+        title="逐篇标记已发布"
+        open={!!publishingTaskId}
+        onCancel={() => { if (!publishingArticleId) setPublishingTaskId(null); }}
+        footer={null}
+        destroyOnHidden
+      >
+        {publishError && <Alert type="error" showIcon title={publishError} style={{ marginBottom: 16 }} />}
+        {!publishingTask && <Alert type="info" showIcon title="任务已不在当前筛选结果中，请清除筛选或刷新列表" />}
+        {publishingTask && <List
+          dataSource={pendingArticles}
+          locale={{ emptyText: '这项任务已没有待发布文章' }}
+          renderItem={(article, index) => {
+            const websiteId = article.website || publishingTask.websites[0];
+            const website = websites.find(site => site.id === websiteId);
+            return <List.Item actions={[
+              <Popconfirm
+                key="publish"
+                title="确认标记已发布"
+                description="请确认这篇文章已经完成网站发布。"
+                okText="确认"
+                cancelText="取消"
+                onConfirm={() => publishOne(publishingTask.id, article.id)}
+              >
+                <Button type="primary" size="small" loading={publishingArticleId === article.id} disabled={!!publishingArticleId}>
+                  标记已发布
+                </Button>
+              </Popconfirm>,
+            ]}>
+              <List.Item.Meta
+                title={`文章 ${index + 1} · ${article.id.slice(0, 8)}`}
+                description={
+                  <Space orientation="vertical" size={0}>
+                    <Text type="secondary">发布网站：{website ? `${website.name} (${website.platform})` : websiteId || '未设置'} · 生成者：{producerName(articleProducerId(publishingTask.content_producer_id, article))}</Text>
+                    <Text ellipsis style={{ maxWidth: 300 }}>{article.content?.replace(/<[^>]+>/g, ' ').slice(0, 80) || '无内容摘要'}</Text>
+                  </Space>
+                }
+              />
+            </List.Item>;
+          }}
+        />}
+      </Modal>
     </div>
   );
 }
@@ -1648,7 +1730,7 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
   const [activeTab, setActiveTab] = useState(defaultStatus === 'draft' ? 'manual' : 'manual');
   const { websites } = useWebsites();
   const { prompts } = usePrompts();
-  const { producers, error: producersError } = useContentProducers(defaultStatus === 'draft');
+  const { producers, error: producersError } = useContentProducers(defaultStatus === 'draft' || defaultStatus === 'ready');
   const producerName = (id: string | null | undefined) => producers.find(person => person.id === id)?.name || '未分配';
 
   // 筛选状态
@@ -1662,6 +1744,7 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
   // 日期变化时通知父组件（用于侧边栏统计联动）
   const handleDateChange = (date: dayjs.Dayjs) => {
     setSelectedDate(date);
+    if (defaultStatus === 'ready') { setFilterProducer(undefined); setFilterWebsite(undefined); }
     onDateChange?.(date);
   };
 
@@ -1769,7 +1852,7 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
   }, [tasks, filterCity, filterPromptType, filterWebsite, filterProducer, filterHasNote, selectedDate]);
 
   // 待发布任务（所有有 ready 状态文章的任务）
-  const readyTasks = useMemo(() => {
+  const readyTaskPool = useMemo(() => {
     return tasks.filter(task => {
       // 至少有一篇文章状态为 ready 或 published
       const hasReadyArticle = task.articles.some(a => a.status === 'ready' || a.status === 'published');
@@ -1784,10 +1867,12 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
       if (dayjs(task.deadline).format('YYYY-MM-DD') !== selectedDate.format('YYYY-MM-DD')) return false;
       if (filterCity && task.city !== filterCity) return false;
       if (filterPromptType && task.prompt_type !== filterPromptType) return false;
-      if (filterWebsite && (!task.websites || !task.websites.includes(filterWebsite))) return false;
       return true;
     });
-  }, [tasks, filterCity, filterPromptType, filterWebsite, selectedDate]);
+  }, [tasks, filterCity, filterPromptType, selectedDate]);
+  const readyFilterOptions = useMemo(() => readyTaskFilterOptions(readyTaskPool), [readyTaskPool]);
+  const readyTasks = useMemo(() => readyTaskPool.filter(task => matchesReadyTaskFilters(task, filterProducer, filterWebsite)),
+    [readyTaskPool, filterProducer, filterWebsite]);
 
   // 已完成任务（所有文章都已发布的任务）
   const completedTasks = useMemo(() => {
@@ -2212,6 +2297,11 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
         }
       },
     });
+  };
+
+  const handleMarkPublished = async (taskId: string, articleId: string) => {
+    await markReadyArticlePublished(taskId, articleId);
+    await refreshTasks();
   };
 
   if (error) {
@@ -2666,8 +2756,39 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
                   待发布任务 <Text style={{ fontWeight: 'bold', color: '#1890ff' }}>{readyTasks.length}</Text> 个
                 </Text>
               </Space>
+              <Space wrap>
+                <Select
+                  placeholder="筛选生成者"
+                  value={filterProducer}
+                  onChange={setFilterProducer}
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  style={{ width: 180 }}
+                  options={readyFilterOptions.producerIds.map(id => ({
+                    value: id || UNASSIGNED_PRODUCER,
+                    label: id ? (producers.find(person => person.id === id)?.name || id) : '未分配',
+                  }))}
+                />
+                <Select
+                  placeholder="筛选发布网站"
+                  value={filterWebsite}
+                  onChange={setFilterWebsite}
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  style={{ width: 230 }}
+                  options={readyFilterOptions.websiteIds.map(id => {
+                    const site = websites.find(website => website.id === id);
+                    return { value: id, label: site ? `${site.name} (${site.platform})` : id };
+                  })}
+                />
+                {(filterProducer || filterWebsite) && <Button onClick={() => { setFilterProducer(undefined); setFilterWebsite(undefined); }}>清除筛选</Button>}
+                <Text type="secondary">筛选项来自当前日期的待发布文章</Text>
+              </Space>
             </Space>
           </Card>
+          {producersError && <Alert type="error" showIcon title={producersError} style={{ marginBottom: 16 }} />}
 
           {/* 待发布任务列表 */}
           <Card style={{ borderRadius: 20 }}>
@@ -2678,6 +2799,8 @@ export default function ContentWriter({ defaultStatus, onOpenSettings, onDateCha
               onDeleteTask={handleDeleteTask}
               websites={websites}
               prompts={prompts}
+              producerName={id => id ? (producers.find(person => person.id === id)?.name || id) : '未分配'}
+              onMarkPublished={handleMarkPublished}
             />
           </Card>
         </>
