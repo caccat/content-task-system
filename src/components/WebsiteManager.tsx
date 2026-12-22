@@ -1,19 +1,34 @@
-import { useState, useMemo } from 'react';
-import { Card, Table, Button, Input, InputNumber, Space, message, Popconfirm, Tag, Select, Tooltip } from 'antd';
-import { PlusOutlined, DeleteOutlined, EditOutlined, SaveOutlined, CloseOutlined, SearchOutlined } from '@ant-design/icons';
+import { useState, useMemo, useRef } from 'react';
+import { Alert, Card, Table, Button, Input, InputNumber, Modal, Space, message, Popconfirm, Tag, Select, Tooltip } from 'antd';
+import { PlusOutlined, DeleteOutlined, EditOutlined, SaveOutlined, CloseOutlined, SearchOutlined, ImportOutlined } from '@ant-design/icons';
 import { useWebsites } from '../hooks/useWebsites';
 import type { Website, WebsiteStatus, LutuituiMedia } from '../types';
 import { WEBSITE_STATUS_OPTIONS } from '../types';
 import MediaSearchModal from './MediaSearchModal';
+import { findExistingWebsite, matchesWebsiteSearch, parseWebsiteImport, runWebsiteImport, type ExistingWebsiteName, type WebsiteImportAction } from '../utils/websiteImport';
+import { websiteImportGateway } from '../services/websiteImport';
 
 export default function WebsiteManager() {
-  const { websites, loading, createWebsite, updateWebsite, updateWebsiteStatus, deleteWebsite } = useWebsites();
+  const { websites, loading, error: websiteError, createWebsite, updateWebsite, updateWebsiteStatus, deleteWebsite, refreshWebsites } = useWebsites();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingData, setEditingData] = useState<Partial<Website>>({});
   const [isAdding, setIsAdding] = useState(false);
   const [newWebsite, setNewWebsite] = useState<Partial<Website>>({ name: '', platform: '', price: 0, status: undefined });
   const [saving, setSaving] = useState(false);
   const [statusFilter, setStatusFilter] = useState<WebsiteStatus | 'all'>('all');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importStatus, setImportStatus] = useState<WebsiteStatus>('round1_test');
+  const [importChoices, setImportChoices] = useState<Record<number, 'skip' | 'overwrite'>>({});
+  const [importCompletedLines, setImportCompletedLines] = useState<number[]>([]);
+  const [importFailures, setImportFailures] = useState<Array<{ line: number; error: string }>>([]);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importSaving, setImportSaving] = useState(false);
+  const [importExisting, setImportExisting] = useState<ExistingWebsiteName[]>([]);
+  const [importExistingLoading, setImportExistingLoading] = useState(false);
+  const [importExistingError, setImportExistingError] = useState<string | null>(null);
+  const importLoadVersion = useRef(0);
 
   // 鹿推推搜索弹窗
   const [mediaModalOpen, setMediaModalOpen] = useState(false);
@@ -22,22 +37,86 @@ export default function WebsiteManager() {
 
   // 筛选后的网站列表
   const filteredWebsites = useMemo(() => {
-    if (statusFilter === 'all') return websites;
-    return websites.filter(w => w.status === statusFilter);
-  }, [websites, statusFilter]);
+    return websites.filter(site =>
+      (statusFilter === 'all' || site.status === statusFilter)
+      && matchesWebsiteSearch(site.name, searchTerm)
+    );
+  }, [websites, statusFilter, searchTerm]);
 
-  const getStatusColor = (status: WebsiteStatus) => {
-    switch (status) {
-      case 'round1_test': return 'orange';
-      case 'round2_test': return 'blue';
-      case 'approved': return 'green';
-      default: return 'default';
+  const importRows = useMemo(() => parseWebsiteImport(importText), [importText]);
+  const importPreview = useMemo(() => importRows.map(row => ({
+    ...row, matches: findExistingWebsite(row.name, importExisting),
+  })), [importRows, importExisting]);
+  const importHasErrors = importPreview.some(row => row.error || row.matches.length > 1);
+
+  const loadImportExisting = async () => {
+    const version = ++importLoadVersion.current;
+    setImportExistingLoading(true);
+    try {
+      const names = await websiteImportGateway.listNames();
+      if (version === importLoadVersion.current) { setImportExisting(names); setImportExistingError(null); }
+    } catch (cause) {
+      if (version === importLoadVersion.current) setImportExistingError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (version === importLoadVersion.current) setImportExistingLoading(false);
     }
   };
 
-  const getStatusLabel = (status: WebsiteStatus) => {
-    const option = WEBSITE_STATUS_OPTIONS.find(o => o.value === status);
-    return option?.label || status;
+  const openImport = () => {
+    setImportText('');
+    setImportChoices({});
+    setImportCompletedLines([]);
+    setImportFailures([]);
+    setImportError(null);
+    setImportExisting([]);
+    setImportExistingError(null);
+    setImportStatus(statusFilter === 'all' ? 'round1_test' : statusFilter);
+    setImportOpen(true);
+    void loadImportExisting();
+  };
+
+  const changeImportText = (text: string) => {
+    setImportText(text);
+    setImportChoices({});
+    setImportCompletedLines([]);
+    setImportFailures([]);
+    setImportError(null);
+  };
+
+  const confirmImport = async () => {
+    if (!importRows.length) { message.warning('请先粘贴三列网站数据'); return; }
+    if (importHasErrors) { message.error('请先修正预览中标红的行'); return; }
+    if (importExistingLoading || importExistingError) { message.error('请先成功读取现有网站名单'); return; }
+    const pending = importPreview.filter(row => !importCompletedLines.includes(row.line));
+    if (!pending.length) { message.info('本次没有待导入的网站'); return; }
+    const planned = pending.map(row => {
+      const action: WebsiteImportAction = row.matches.length ? (importChoices[row.line] || 'skip') : 'add';
+      return { ...row, action, expectedExistingId: row.matches[0]?.id || null };
+    });
+    setImportSaving(true);
+    setImportError(null);
+    try {
+      const result = await runWebsiteImport(planned, importStatus, websiteImportGateway);
+      const completed = [...result.createdLines, ...result.overwrittenLines, ...result.skippedLines];
+      setImportCompletedLines(previous => [...new Set([...previous, ...completed])]);
+      setImportFailures(result.failures);
+      if (result.createdLines.length || result.overwrittenLines.length) await refreshWebsites();
+      if (result.failures.length) await loadImportExisting();
+      const summary = `新增 ${result.createdLines.length} 个、覆盖 ${result.overwrittenLines.length} 个、跳过 ${result.skippedLines.length} 个`;
+      if (result.failures.length) {
+        message.warning(`${summary}；${result.failures.length} 个失败，请查看并重试`);
+      } else {
+        message.success(`批量导入完成：${summary}`);
+        setStatusFilter(importStatus);
+        setImportOpen(false);
+      }
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      setImportError(detail);
+      message.error(`批量导入失败：${detail}`);
+    } finally {
+      setImportSaving(false);
+    }
   };
 
   const formatDateTime = (dateStr: string) => {
@@ -328,6 +407,13 @@ export default function WebsiteManager() {
       render: (date: string) => formatDateTime(date),
     },
     {
+      title: '创建日期',
+      dataIndex: 'created_at',
+      key: 'created_at',
+      width: 150,
+      render: (date: string) => formatDateTime(date),
+    },
+    {
       title: '操作',
       key: 'action',
       width: 140,
@@ -393,19 +479,16 @@ export default function WebsiteManager() {
         bordered={false}
         extra={
           !isAdding && (
-            <Button
-              type="primary"
-              icon={<PlusOutlined />}
-              onClick={startAdd}
-            >
-              添加网站
-            </Button>
+            <Space>
+              <Button icon={<ImportOutlined />} onClick={openImport}>批量导入</Button>
+              <Button type="primary" icon={<PlusOutlined />} onClick={startAdd}>添加网站</Button>
+            </Space>
           )
         }
       >
         {/* 状态筛选 */}
         <div style={{ marginBottom: 16 }}>
-          <Space>
+          <Space wrap>
             <span>筛选状态：</span>
             <Select
               value={statusFilter}
@@ -416,11 +499,20 @@ export default function WebsiteManager() {
                 ...WEBSITE_STATUS_OPTIONS.map(o => ({ label: o.label, value: o.value })),
               ]}
             />
+            <Input
+              value={searchTerm}
+              onChange={event => setSearchTerm(event.target.value)}
+              placeholder="搜索网站名称"
+              prefix={<SearchOutlined />}
+              allowClear
+              style={{ width: 240 }}
+            />
             <span style={{ color: '#999' }}>
-              共 {filteredWebsites.length} 个网站
+              显示 {filteredWebsites.length} / {websites.length} 个网站
             </span>
           </Space>
         </div>
+        {websiteError && <Alert type="error" showIcon title={`读取网站失败：${websiteError}`} style={{ marginBottom: 16 }} />}
 
         {isAdding && (
           <Card size="small" style={{ marginBottom: 16, background: '#f6ffed' }}>
@@ -486,10 +578,79 @@ export default function WebsiteManager() {
           rowKey="id"
           loading={loading}
           pagination={false}
-          scroll={{ x: 1000 }}
+          scroll={{ x: 1150 }}
           locale={{ emptyText: '暂无网站数据，请点击右上角添加' }}
         />
       </Card>
+
+      <Modal
+        title="批量导入发布网站"
+        open={importOpen}
+        onCancel={() => { if (!importSaving) { importLoadVersion.current++; setImportOpen(false); } }}
+        onOk={confirmImport}
+        okText={importFailures.length ? '重试未完成的行' : '确认导入'}
+        okButtonProps={{ loading: importSaving, disabled: !importRows.length || importHasErrors || importExistingLoading || !!importExistingError }}
+        cancelButtonProps={{ disabled: importSaving }}
+        width={960}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <div>从表格复制三列后粘贴：网站名称、投稿平台、发布单价。可带表头；整批网站使用同一个状态。</div>
+          <Input.TextArea
+            value={importText}
+            onChange={event => changeImportText(event.target.value)}
+            rows={6}
+            disabled={importSaving}
+            placeholder={'网站名称\t投稿平台\t发布单价\n示例网站\t投稿平台A\t100'}
+          />
+          <Space>
+            <span>整批网站状态：</span>
+            <Select
+              value={importStatus}
+              onChange={setImportStatus}
+              disabled={importSaving}
+              style={{ width: 150 }}
+              options={WEBSITE_STATUS_OPTIONS.map(option => ({ label: option.label, value: option.value }))}
+            />
+            <span>共 {importRows.length} 行；待处理 {importRows.length - importCompletedLines.length} 行</span>
+          </Space>
+          <div style={{ color: '#666' }}>同名网站默认跳过；可逐行改为覆盖。覆盖会保留网站 ID 和原有媒体绑定，并更新创建日期。</div>
+          {importError && <Alert type="error" showIcon title={importError} />}
+          {importExistingError && <Alert type="error" showIcon title={importExistingError} action={<Button size="small" onClick={() => void loadImportExisting()}>重试</Button>} />}
+          {importFailures.length > 0 && <Alert type="error" showIcon title={`${importFailures.length} 行导入失败`} description={importFailures.map(failure => (
+            <div key={failure.line}>第 {failure.line} 行：{failure.error}</div>
+          ))} />}
+          <Table
+            size="small"
+            rowKey="line"
+            dataSource={importPreview}
+            loading={importExistingLoading}
+            pagination={{ pageSize: 10 }}
+            scroll={{ x: 740 }}
+            columns={[
+              { title: '行', dataIndex: 'line', width: 55 },
+              { title: '网站名称', dataIndex: 'name', width: 175, ellipsis: true },
+              { title: '投稿平台', dataIndex: 'platform', width: 145, ellipsis: true },
+              { title: '发布单价', dataIndex: 'price', width: 105, render: (price: number | null) => price === null ? '-' : `¥${price.toFixed(2)}` },
+              { title: '结果与处理', width: 255, render: (_: unknown, row: typeof importPreview[number]) => {
+                if (row.error) return <Tag color="red">{row.error}</Tag>;
+                if (row.matches.length > 1) return <Tag color="red">库中有多个同名网站，请先处理</Tag>;
+                if (importCompletedLines.includes(row.line)) return <Tag color="green">本次已处理</Tag>;
+                if (!row.matches.length) return <Tag color="green">新增</Tag>;
+                return <Space size="small">
+                  <Tag color="orange">与现有网站同名</Tag>
+                  <Select
+                    size="small"
+                    value={importChoices[row.line] || 'skip'}
+                    onChange={value => setImportChoices(previous => ({ ...previous, [row.line]: value }))}
+                    style={{ width: 78 }}
+                    options={[{ label: '跳过', value: 'skip' }, { label: '覆盖', value: 'overwrite' }]}
+                  />
+                </Space>;
+              } },
+            ]}
+          />
+        </Space>
+      </Modal>
 
       <MediaSearchModal
         open={mediaModalOpen}
