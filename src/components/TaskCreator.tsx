@@ -1,8 +1,8 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { Form, Input, Select, DatePicker, InputNumber, Button, Card, message, Space, Tabs, Table, Tag, Divider, Typography, Collapse, Modal, Empty, Row, Col, Badge, Popconfirm, Checkbox, DatePicker as AntDatePicker, Tooltip, Dropdown, Alert } from 'antd';
 import { PlusOutlined, MinusOutlined, DeleteOutlined, CopyOutlined, CheckCircleOutlined, SettingOutlined, EyeOutlined, CalendarOutlined, FilterOutlined, ExclamationCircleOutlined, ColumnHeightOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
-import { useTasks } from '../hooks/useSupabase';
+import { invalidateTasksCache, useTasks } from '../hooks/useSupabase';
 import { useWebsites } from '../hooks/useWebsites';
 import { usePrompts } from '../hooks/usePrompts';
 import { supabase } from '../supabase';
@@ -12,6 +12,8 @@ import { updateTaskDeadlineIfIncomplete } from '../services/batchTaskDeadline';
 import { useContentProducers } from '../hooks/useContentProducers';
 import { articleProducerId, buildBatchTasks, isBlankDraftArticle, summarizeBatchAssignments, updateArticleProducerAssignments, validateBatchAssignmentTargets, type ProducerAssignmentFailure } from '../utils/batchAssignments';
 import { reassignBlankDraftArticle, requireActiveProducer } from '../services/articleProducer';
+import { batchCreationGateway } from '../services/batchCreation';
+import { BATCH_CREATION_INTENT_KEY, createBatchOnce, parseBatchCreationIntent, prepareBatchCreationIntent, type BatchCreationIntent, type BatchCreationProgress, type BatchCreationTask } from '../utils/batchCreation';
 
 const { TextArea } = Input;
 const { Text, Title } = Typography;
@@ -309,7 +311,7 @@ function classifyPromptType(typeName: string): 'original' | 'multi' | 'online' {
 }
 
 // 批量任务创建 - 新设计
-function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit: (tasks: ReturnType<typeof buildBatchTasks>) => Promise<void>; loading: boolean; hideCreatedTab?: boolean }) {
+function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit: (tasks: BatchCreationTask[], intent: BatchCreationIntent, onProgress: (progress: BatchCreationProgress) => void) => Promise<BatchCreationProgress>; loading: boolean; hideCreatedTab?: boolean }) {
   const [activeTab, setActiveTab] = useState<'create' | 'created'>('create');
   const [categoryTab, setCategoryTab] = useState<'all' | 'original' | 'multi' | 'online'>('all');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
@@ -347,14 +349,24 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
   const previewTasks = useMemo(() => buildBatchTasks(rows), [rows]);
   const [previewVisible, setPreviewVisible] = useState(false);
   const [draftRestored, setDraftRestored] = useState(false);
+  const restorationChecked = useRef(false);
+  const restoredThisMount = useRef(false);
+  const creatingRef = useRef(false);
+  const [creating, setCreating] = useState(false);
+  const [creationProgress, setCreationProgress] = useState<BatchCreationProgress | null>(null);
+  const [creationError, setCreationError] = useState<string | null>(null);
+  const [pendingIntent, setPendingIntent] = useState<BatchCreationIntent | null>(null);
 
   // 页面加载时恢复草稿
   useEffect(() => {
-    if (draftRestored) return; // 避免重复恢复
+    if (restorationChecked.current) return; // 本次挂载仅检查一次，损坏的记录也不会触发反复渲染
+    restorationChecked.current = true;
     
-    const savedDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
-    if (savedDraft) {
-      try {
+    try {
+      const intent = parseBatchCreationIntent(localStorage.getItem(BATCH_CREATION_INTENT_KEY));
+      setPendingIntent(intent?.started ? intent : null);
+      const savedDraft = intent?.started ? intent.rows : localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (savedDraft) {
         const draft = JSON.parse(savedDraft);
         if (Array.isArray(draft) && draft.length > 0) {
           // 将 deadline 字符串转换为 dayjs 对象
@@ -363,18 +375,21 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
             deadline: dayjs(row.deadline),
           }));
           setRows(restoredRows);
+          restoredThisMount.current = true;
           setDraftRestored(true);
-          message.info('已恢复上次保存的草稿');
+          message.info(intent?.started ? '已恢复上次未完成的批次，可重新预览后继续创建' : '已恢复上次保存的草稿');
         }
-      } catch (e) {
-        console.error('恢复草稿失败:', e);
       }
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      console.error('恢复批量创建记录失败:', e);
+      message.error(`恢复批量创建记录失败：${detail}`);
     }
   }, [draftRestored]);
 
   // 当提示词类型变化时，如果还没有恢复过草稿，则初始化数据
   useEffect(() => {
-    if (promptTypes.length > 0 && !draftRestored) {
+    if (promptTypes.length > 0 && !draftRestored && !restoredThisMount.current) {
       // 只有在没有恢复过草稿时才创建空行
       const configs: Record<string, WebsiteConfig[]> = {};
       promptTypes.forEach(type => {
@@ -785,6 +800,7 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
 
   // 预览并创建
   const handlePreview = () => {
+    if (creatingRef.current) { message.info('正在创建这批任务，请等待完成'); return; }
     if (producersLoading) { message.warning('正在读取生成者名单，请稍后重试'); return; }
     if (producersError) { message.error(producersError); return; }
     const configuredRows = rows.filter(row => Object.values(row.promptTypeConfigs).some(configs => configs.some(config => config.count > 0)));
@@ -800,7 +816,17 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
       message.error('没有可创建的任务');
       return;
     }
-    setPreviewVisible(true);
+    try {
+      const previous = parseBatchCreationIntent(localStorage.getItem(BATCH_CREATION_INTENT_KEY));
+      const intent = prepareBatchCreationIntent(tasks, JSON.stringify(rows), previous, () => crypto.randomUUID());
+      localStorage.setItem(BATCH_CREATION_INTENT_KEY, JSON.stringify(intent));
+      setPendingIntent(intent.started ? intent : null);
+      setCreationProgress(null);
+      setCreationError(null);
+      setPreviewVisible(true);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
   };
 
   // 保存草稿
@@ -814,25 +840,70 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
     localStorage.removeItem(DRAFT_STORAGE_KEY);
   };
 
+  const restorePendingBatch = () => {
+    if (!pendingIntent?.started) return;
+    try {
+      const savedRows = JSON.parse(pendingIntent.rows);
+      if (!Array.isArray(savedRows) || !savedRows.length) throw new Error('保存的批次配置无效');
+      setRows(savedRows.map((row: BatchTaskRow) => ({ ...row, deadline: dayjs(row.deadline) })));
+      setPreviewVisible(false);
+      setCreationError(null);
+      message.info('已恢复上次批次，请重新预览并继续创建');
+    } catch (error) {
+      message.error(`无法恢复上次批次：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  const abandonPendingBatch = () => {
+    try {
+      localStorage.removeItem(BATCH_CREATION_INTENT_KEY);
+      setPendingIntent(null);
+      setCreationProgress(null);
+      setCreationError(null);
+      message.warning('已放弃上次批次的重试记录；此前可能已创建的任务仍保留在已创建列表');
+    } catch (error) {
+      message.error(`无法清除重试记录：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   // 确认创建
   const handleCreate = async () => {
+    if (creatingRef.current) { message.info('这批任务正在创建，本次点击不会重复提交'); return; }
+    creatingRef.current = true;
+    setCreating(true);
+    setCreationError(null);
     const tasks = previewTasks;
-    if (tasks.length === 0) {
-      message.error('没有可创建的任务');
-      return;
-    }
     try {
+      if (tasks.length === 0) throw new Error('没有可创建的任务');
+      const previous = parseBatchCreationIntent(localStorage.getItem(BATCH_CREATION_INTENT_KEY));
+      const intent = prepareBatchCreationIntent(tasks, JSON.stringify(rows), previous, () => crypto.randomUUID());
+      localStorage.setItem(BATCH_CREATION_INTENT_KEY, JSON.stringify(intent));
       const latestProducers = await refreshProducers();
       const validationError = validateBatchAssignmentTargets(tasks, new Set(managedWebsites.map(site => site.id)), new Set(latestProducers.filter(person => person.is_active).map(person => person.id)));
       if (validationError) throw new Error(validationError);
-      await onSubmit(tasks);
+      const startedIntent = { ...intent, started: true };
+      localStorage.setItem(BATCH_CREATION_INTENT_KEY, JSON.stringify(startedIntent));
+      setPendingIntent(startedIntent);
+      const result = await onSubmit(tasks, startedIntent, setCreationProgress);
+      if (result.recovered) message.info(`已核对并复用 ${result.recovered} 条先前写入的任务或文章，未重复创建`);
+      try {
+        clearDraft(); // 只有全部成功后才清空草稿
+        localStorage.removeItem(BATCH_CREATION_INTENT_KEY);
+        setPendingIntent(null);
+      } catch (storageError) {
+        message.warning(`任务已创建成功，但清除本地重试记录失败：${storageError instanceof Error ? storageError.message : String(storageError)}`);
+      }
       setPreviewVisible(false);
       setRows([createEmptyRow()]);
       setSelectedRowKeys([]);
-      clearDraft(); // 只有成功后才清空草稿
     } catch (error: any) {
-      message.error('创建失败: ' + (error.message || '请检查网络或数据库'));
+      const detail = error?.message || '请检查网络或数据库';
+      setCreationError(detail);
+      message.error('创建失败: ' + detail);
       // 创建失败时不关闭弹窗、不清空草稿，保留用户数据
+    } finally {
+      creatingRef.current = false;
+      setCreating(false);
     }
   };
 
@@ -879,6 +950,18 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
       label: '批量创建',
       children: (
         <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          {pendingIntent?.started && <Alert
+            type="warning"
+            showIcon
+            title="上次批量创建尚未确认全部完成"
+            description="已创建的任务和文章会在重试时核对并复用。请继续上次批次；若要开始不同的批次，先到已创建核对已有任务。"
+            action={<Space>
+              <Button size="small" onClick={restorePendingBatch}>恢复上次批次</Button>
+              <Popconfirm title="放弃上次批次的重试记录？" description="已写入的任务不会删除；再创建相同配置可能重复。" onConfirm={abandonPendingBatch} okText="放弃" cancelText="取消">
+                <Button size="small" danger>放弃重试</Button>
+              </Popconfirm>
+            </Space>}
+          />}
           <Tabs
             activeKey={categoryTab}
             onChange={(key) => setCategoryTab(key as 'all' | 'original' | 'multi' | 'online')}
@@ -999,12 +1082,17 @@ function BatchTaskForm({ onSubmit, loading, hideCreatedTab = false }: { onSubmit
       <Modal
         title="确认创建任务"
         open={previewVisible}
-        onCancel={() => setPreviewVisible(false)}
+        onCancel={() => { if (!creating) setPreviewVisible(false); }}
         onOk={handleCreate}
-        confirmLoading={loading}
+        confirmLoading={creating || loading}
+        okButtonProps={{ disabled: creating || loading }}
+        closable={!creating}
+        maskClosable={!creating}
         width={900}
       >
         <Space direction="vertical" style={{ width: '100%' }}>
+          {creationProgress && <Alert type="info" showIcon title={`已核对 ${creationProgress.completed}/${creationProgress.total} 个任务；复用先前写入 ${creationProgress.recovered} 条`} />}
+          {creationError && <Alert type="error" showIcon title="批量创建中断，可在本页面重试" description={creationError} />}
           <Text>共 {previewCityCount} 个城市，{previewSummary.total} 篇文章，将全部创建</Text>
           <Table
             rowKey="id"
@@ -2458,12 +2546,10 @@ function CreateTaskPage() {
     }
   };
 
-  const handleBatchSubmit = async (tasks: any[]) => {
+  const handleBatchSubmit = async (tasks: BatchCreationTask[], intent: BatchCreationIntent, onProgress: (progress: BatchCreationProgress) => void): Promise<BatchCreationProgress> => {
     setLoading(true);
     try {
-      for (const task of tasks) {
-        await createTask(task);
-      }
+      const result = await createBatchOnce(tasks, intent, batchCreationGateway, onProgress);
       message.success(`成功创建 ${tasks.length} 个任务！`);
       // 批量创建成功后，向飞书群发送一条汇总通知（通知失败不影响主流程）
       if (tasks.length > 0) {
@@ -2479,10 +2565,13 @@ function CreateTaskPage() {
           );
         });
       }
+      return result;
     } catch (error: any) {
-      message.error('批量创建失败: ' + (error.message || '请检查数据库表是否已创建'));
+      console.error('批量创建失败:', error);
       throw error; // 向上抛出，让调用方知道失败了
     } finally {
+      // 即使中途失败也可能已有部分任务写入；切换到「已创建」时必须重新读取。
+      invalidateTasksCache();
       setLoading(false);
     }
   };
