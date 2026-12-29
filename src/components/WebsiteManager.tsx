@@ -473,7 +473,7 @@ export default function WebsiteManager() {
   ];
 
   return (
-    <div style={{ maxWidth: 1200, margin: '0 auto', padding: '24px' }}>
+    <div style={{ width: '100%', padding: '16px' }}>
       <Card
         title="发布网站管理"
         bordered={false}
