@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { Form, Input, Select, DatePicker, InputNumber, Button, Card, message, Space, Tabs, Table, Tag, Divider, Typography, Collapse, Modal, Empty, Row, Col, Badge, Popconfirm, Checkbox, DatePicker as AntDatePicker, Tooltip, Dropdown, Alert } from 'antd';
-import { PlusOutlined, MinusOutlined, DeleteOutlined, CopyOutlined, CheckCircleOutlined, SettingOutlined, EyeOutlined, CalendarOutlined, FilterOutlined, ExclamationCircleOutlined, ColumnHeightOutlined } from '@ant-design/icons';
+import { PlusOutlined, MinusOutlined, DeleteOutlined, CopyOutlined, CheckCircleOutlined, SettingOutlined, EyeOutlined, CalendarOutlined, FilterOutlined, ExclamationCircleOutlined, ColumnHeightOutlined, SearchOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { invalidateTasksCache, useTasks } from '../hooks/useSupabase';
 import { useWebsites } from '../hooks/useWebsites';
@@ -14,6 +14,7 @@ import { articleProducerId, buildBatchTasks, isBlankDraftArticle, summarizeBatch
 import { reassignBlankDraftArticle, requireActiveProducer } from '../services/articleProducer';
 import { batchCreationGateway } from '../services/batchCreation';
 import { BATCH_CREATION_INTENT_KEY, createBatchOnce, parseBatchCreationIntent, prepareBatchCreationIntent, type BatchCreationIntent, type BatchCreationProgress, type BatchCreationTask } from '../utils/batchCreation';
+import { matchesCreatedTaskArticleSearch, visibleCreatedTaskIds } from '../utils/createdTaskSearch';
 
 const { TextArea } = Input;
 const { Text, Title } = Typography;
@@ -1591,6 +1592,9 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
   const [websiteFilter, setWebsiteFilter] = useState<string>('all');
   // 提示词类型筛选
   const [promptTypeFilter, setPromptTypeFilter] = useState<string>('all');
+  const [websiteNameSearch, setWebsiteNameSearch] = useState('');
+  const [citySearch, setCitySearch] = useState('');
+  const [noteSearch, setNoteSearch] = useState('');
   // 批量修改网站弹窗
   const [batchWebsiteModalVisible, setBatchWebsiteModalVisible] = useState(false);
   const [batchNewWebsite, setBatchNewWebsite] = useState<string>('');
@@ -1609,7 +1613,8 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
   const [producerTargetId, setProducerTargetId] = useState<string>();
   const [producerSaving, setProducerSaving] = useState(false);
   const [producerFailures, setProducerFailures] = useState<ProducerAssignmentFailure[]>([]);
-  const { websites: managedWebsites } = useWebsites();
+  const { websites: managedWebsites, error: websitesError, refreshWebsites } = useWebsites();
+  const websiteNames = useMemo(() => new Map(managedWebsites.map(site => [site.id, site.name])), [managedWebsites]);
   const promptTypes = usePromptTypes();
   const { producers, loading: producersLoading, error: producersError } = useContentProducers();
 
@@ -1635,7 +1640,7 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
     });
   }, [tasks, selectedDate]);
 
-  // 按城市和提示词类型分组统计（基于文章真实状态），支持状态和网站筛选
+  // 按城市和提示词类型分组统计；所有筛选都落在文章上，再汇总可见文章。
   const groupedStats = useMemo(() => {
     const groups: Record<string, { 
       city: string; 
@@ -1670,8 +1675,11 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
       taskArticles.forEach(article => {
         const statusMatch = statusFilter === 'all' || article.status === statusFilter;
         const websiteMatch = websiteFilter === 'all' || article.website === websiteFilter;
+        const searchMatch = matchesCreatedTaskArticleSearch(task, article, websiteNames, {
+          websiteName: websiteNameSearch, city: citySearch, note: noteSearch,
+        });
         
-        if (!statusMatch || !websiteMatch) return;
+        if (!statusMatch || !websiteMatch || !searchMatch) return;
 
         groups[key].articles.push(article);
         
@@ -1687,7 +1695,14 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
     });
     
     return Object.values(groups).filter(g => g.total > 0);
-  }, [filteredTasks, statusFilter, websiteFilter, promptTypeFilter]);
+  }, [filteredTasks, statusFilter, websiteFilter, promptTypeFilter, websiteNames, websiteNameSearch, citySearch, noteSearch]);
+
+  const selectedVisibleTaskIds = useMemo(() => {
+    const selected = new Set(selectedRowKeys.map(String));
+    return [...new Set(groupedStats
+      .filter(group => selected.has(`${group.city}-${group.promptType}`))
+      .flatMap(visibleCreatedTaskIds))];
+  }, [groupedStats, selectedRowKeys]);
 
   // 从当前日期的任务文章中动态提取已有的网站选项
   const availableWebsiteOptions = useMemo(() => {
@@ -1867,22 +1882,14 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
 
   // 处理批量删除
   const handleBatchDelete = async () => {
-    if (selectedRowKeys.length === 0) {
+    if (!selectedVisibleTaskIds.length) {
       message.warning('请先选择要删除的任务');
       return;
     }
     
     try {
-      for (const key of selectedRowKeys) {
-        const record = groupedStats.find(g => `${g.city}-${g.promptType}` === key);
-        if (record) {
-          const tasksToDelete = filteredTasks.filter(
-            t => t.city === record.city && t.prompt_type === record.promptType
-          );
-          for (const task of tasksToDelete) {
-            await deleteTask(task.id);
-          }
-        }
+      for (const taskId of selectedVisibleTaskIds) {
+        await deleteTask(taskId);
       }
       
       message.success('批量删除成功');
@@ -2150,9 +2157,7 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
       key: 'action',
       width: 170,
       render: (_: any, record: any) => {
-        const tasksToEdit = filteredTasks.filter(
-          t => t.city === record.city && t.prompt_type === record.promptType
-        );
+        const visibleTaskIds = visibleCreatedTaskIds(record);
         
         return (
           <Space size="small">
@@ -2161,10 +2166,10 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
             </Button>
             <Popconfirm
               title="确定删除?"
-              description={`删除 ${record.city} 的 ${record.total} 篇文章`}
+              description={`删除 ${record.city} 当前筛选命中的 ${visibleTaskIds.length} 个任务及其全部文章`}
               onConfirm={async () => {
-                for (const task of tasksToEdit) {
-                  await deleteTask(task.id);
+                for (const taskId of visibleTaskIds) {
+                  await deleteTask(taskId);
                 }
                 message.success('删除成功');
                 refreshTasks();
@@ -2199,15 +2204,23 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size="middle">
+      {websitesError && (
+        <Alert
+          type="error"
+          showIcon
+          title={`网站列表加载失败：${websitesError}`}
+          action={<Button size="small" onClick={refreshWebsites}>重试</Button>}
+        />
+      )}
       <Space wrap>
         <DatePicker
           value={selectedDate}
-          onChange={(date) => date && setSelectedDate(date)}
+          onChange={(date) => { if (date) { setSelectedDate(date); setSelectedRowKeys([]); } }}
           format="YYYY-MM-DD"
         />
         <Select
           value={statusFilter}
-          onChange={(v) => setStatusFilter(v)}
+          onChange={(v) => { setStatusFilter(v); setSelectedRowKeys([]); }}
           style={{ width: 120 }}
           size="middle"
         >
@@ -2218,7 +2231,7 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
         </Select>
         <Select
           value={websiteFilter}
-          onChange={(v) => setWebsiteFilter(v)}
+          onChange={(v) => { setWebsiteFilter(v || 'all'); setSelectedRowKeys([]); }}
           style={{ width: 200 }}
           size="middle"
           allowClear
@@ -2233,7 +2246,7 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
         </Select>
         <Select
           value={promptTypeFilter}
-          onChange={(v) => setPromptTypeFilter(v)}
+          onChange={(v) => { setPromptTypeFilter(v || 'all'); setSelectedRowKeys([]); }}
           style={{ width: 200 }}
           size="middle"
           allowClear
@@ -2246,6 +2259,30 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
             </Select.Option>
           ))}
         </Select>
+        <Input
+          value={websiteNameSearch}
+          onChange={event => { setWebsiteNameSearch(event.target.value); setSelectedRowKeys([]); }}
+          placeholder="搜索网站名称"
+          prefix={<SearchOutlined />}
+          allowClear
+          style={{ width: 180 }}
+        />
+        <Input
+          value={citySearch}
+          onChange={event => { setCitySearch(event.target.value); setSelectedRowKeys([]); }}
+          placeholder="搜索城市"
+          prefix={<SearchOutlined />}
+          allowClear
+          style={{ width: 150 }}
+        />
+        <Input
+          value={noteSearch}
+          onChange={event => { setNoteSearch(event.target.value); setSelectedRowKeys([]); }}
+          placeholder="搜索备注"
+          prefix={<SearchOutlined />}
+          allowClear
+          style={{ width: 180 }}
+        />
         <Button icon={<FilterOutlined />} onClick={refreshTasks}>刷新</Button>
         <Button 
           type="primary" 
@@ -2270,7 +2307,7 @@ function CreatedTasksList({ onTasksUpdated }: { onTasksUpdated?: () => void }) {
         </Button>
         <Popconfirm
           title="确定批量删除?"
-          description={`删除选中的 ${selectedRowKeys.length} 项任务`}
+          description={`删除当前筛选命中的 ${selectedVisibleTaskIds.length} 个任务及其全部文章`}
           onConfirm={handleBatchDelete}
           okText="确定"
           cancelText="取消"
