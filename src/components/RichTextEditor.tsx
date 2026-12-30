@@ -18,7 +18,7 @@ import {
   ArrowRightOutlined
 } from '@ant-design/icons';
 import { markdownToHtml, isMarkdown, countMarkdownHeadings, htmlToPlainText } from '../utils/markdown';
-import { countArticleCharacters } from '../utils/articleWordCount';
+import { countArticleCharacters, countArticleTitleCharacters } from '../utils/articleWordCount';
 
 interface RichTextEditorProps {
   value: string;
@@ -48,6 +48,7 @@ export default function RichTextEditor({ value, onChange, placeholder }: RichTex
   // 记录已做过 Markdown 兜底转换的内容，避免重复转换
   const convertedValueRef = useRef<string | null>(null);
   const articleWordCount = useMemo(() => countArticleCharacters(htmlToPlainText(value)), [value]);
+  const titleWordCount = useMemo(() => countArticleTitleCharacters(value), [value]);
 
   useEffect(() => {
     setMounted(true);
@@ -520,6 +521,9 @@ export default function RichTextEditor({ value, onChange, placeholder }: RichTex
 
   return (
     <div>
+      <div role="status" aria-live="polite" style={{ textAlign: 'right', color: '#666', fontSize: 12, marginBottom: 8 }}>
+        标题字数：{titleWordCount}（按首个非空行统计，不含空白和 HTML 标签）
+      </div>
       <Tabs 
         defaultActiveKey="edit"
         items={items}
